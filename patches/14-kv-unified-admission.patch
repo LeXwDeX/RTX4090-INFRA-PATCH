@@ -1,0 +1,116 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3063,6 +3063,71 @@
+                         }
+                     }
+ 
++                    // Patch 14: Unified KV budget admission control.
++                    // Under --kv-unified, launching a task whose prompt + generation headroom
++                    // plus currently active slots' projected KV exceeds llama_n_ctx(ctx_tgt)
++                    // causes llama_decode() to fail and abort ALL active slots with
++                    // "Context size has been exceeded.". Defer until an active slot releases.
++                    if (params_base.kv_unified) {
++                        const int64_t n_ctx_total            = (int64_t) llama_n_ctx(ctx_tgt);
++                        const int64_t kv_gen_reserve_default = 12288;
++                        const int64_t kv_safety_margin       = 4096;
++
++                        int     n_active_slots = 0;
++                        int64_t active_kv_need = 0;
++
++                        for (const auto & s : slots) {
++                            if (!s.is_processing()) {
++                                continue;
++                            }
++                            n_active_slots++;
++                            const int64_t cur_tokens  = (int64_t) s.prompt.n_tokens();
++                            const int64_t task_tokens = s.task ? (int64_t) s.task->n_tokens() : 0;
++                            const int64_t base_tokens = std::max(cur_tokens, task_tokens);
++
++                            int64_t rem_reserve = kv_gen_reserve_default;
++                            if (s.n_predict_max > 0) {
++                                const int64_t rem = std::max<int64_t>(0, (int64_t) s.n_predict_max - (int64_t) s.stats.n_gen);
++                                rem_reserve = std::min<int64_t>(rem, kv_gen_reserve_default);
++                            }
++                            active_kv_need += base_tokens + rem_reserve;
++                        }
++
++                        // Deadlock-free invariant: only defer when at least one other slot is active
++                        // and the incoming prompt itself is within single-slot capacity.
++                        if (n_active_slots > 0 && task.n_tokens() <= n_ctx_slot()) {
++                            auto calc_task_need = [&](const server_task & t) -> int64_t {
++                                const int64_t p_tok = (int64_t) t.n_tokens();
++                                const int64_t t_lim = t.params.n_predict != -1 ? t.params.n_predict : params_base.n_predict;
++                                int64_t g_res = kv_gen_reserve_default;
++                                if (t_lim > 0) {
++                                    g_res = std::min<int64_t>(t_lim, kv_gen_reserve_default);
++                                } else if (!t.need_sampling()) {
++                                    g_res = 0;
++                                }
++                                return p_tok + g_res;
++                            };
++
++                            int64_t incoming_need = calc_task_need(task);
++                            if (task.is_parent()) {
++                                for (const auto & ct : task.child_tasks) {
++                                    incoming_need += calc_task_need(ct);
++                                }
++                            }
++
++                            if (active_kv_need + incoming_need + kv_safety_margin > n_ctx_total) {
++                                SRV_INF("kv-unified admission defer: id_task = %d, active_slots = %d, active_kv_need = %lld, incoming_need = %lld, margin = %lld, n_ctx_total = %lld\n",
++                                        id_task, n_active_slots,
++                                        (long long) active_kv_need,
++                                        (long long) incoming_need,
++                                        (long long) kv_safety_margin,
++                                        (long long) n_ctx_total);
++                                queue_tasks.defer(std::move(task));
++                                break;
++                            }
++                        }
++                    }
++
+                     // the task is not deferred past this point
+                     if (plan.update_cache && prompt_cache) {
+                         update_prompt_cache(*slot, task);
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -90,23 +90,29 @@
+ void server_queue::pop_deferred_task(int id_slot) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     if (!queue_tasks_deferred.empty()) {
+-        // try to find a task that uses the specified slot
+-        bool found = false;
+-        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
++        // Patch 14: Move all currently deferred tasks to the front of queue_tasks
++        // (slot-pinned matches first, then FIFO) so releasing a large unified-KV slot
++        // can wake multiple smaller waiting tasks without head-of-line blocking.
++        // Each task that still lacks a slot or KV budget is deferred back once.
++        std::deque<server_task> to_wake;
++        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ) {
+             if (it->id_slot == id_slot) {
+                 QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+-                queue_tasks.emplace_front(std::move(*it));
+-                queue_tasks_deferred.erase(it);
+-                found = true;
+-                break;
++                to_wake.push_back(std::move(*it));
++                it = queue_tasks_deferred.erase(it);
++            } else {
++                ++it;
+             }
+         }
+-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
+-        if (!found) {
++        while (!queue_tasks_deferred.empty()) {
+             QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
+-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
++            to_wake.push_back(std::move(queue_tasks_deferred.front()));
+             queue_tasks_deferred.pop_front();
+         }
++        while (!to_wake.empty()) {
++            queue_tasks.emplace_front(std::move(to_wake.back()));
++            to_wake.pop_back();
++        }
+     }
+     time_last_task = ggml_time_ms();
+     condition_tasks.notify_one();

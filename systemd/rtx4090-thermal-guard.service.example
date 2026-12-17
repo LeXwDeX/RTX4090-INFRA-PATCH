@@ -1,0 +1,23 @@
+# Copy to /etc/systemd/system/rtx4090-thermal-guard.service
+[Unit]
+Description=Dual RTX 4090 NVML + CPU Coretemp Resident Thermal Safeguard
+After=local-fs.target
+ConditionPathExists=!/var/lib/rtx4090-safeguard/tripped.json
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=root
+ExecStart=/usr/bin/python3 /usr/local/lib/rtx4090-safeguard/rtx4090-thermal-guard.py --expected-gpus 2 --gpu-limit 88 --cpu-limit 90 --startup-wait 120 --interval 1.0 --unit qwen4-llama.service
+TimeoutStartSec=150s
+TimeoutStopSec=5s
+WatchdogSec=10s
+WatchdogSignal=SIGKILL
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=78
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

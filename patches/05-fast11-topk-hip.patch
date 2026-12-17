@@ -1,0 +1,444 @@
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -248,9 +248,440 @@
+     }
+ }
+ 
++
++// 11-bit Histogram-Filter + Single-Block Exact Finish Top-K for ROCm / non-CUB targets:
++// Replaces 10-launch 4-pass 8-bit radix (5 full passes over src) with 5 launches and only 2 vectorized passes over src:
++//   1. zero:     reset global 2048-bin histogram & state
++//   2. hist11:   float4-vectorized pass 1 -> 2048-bin LDS histogram (8 KB) -> atomicAdd to global histogram
++//   3. select11: parallel 256-thread scan over 2048 bins -> finds threshold top-11-bit bucket & remaining rank
++//   4. filter11: float4-vectorized pass 2 -> writes (key>>21 > bin_t) directly to dst, compacts (key>>21 == bin_t) into cands[]
++//   5. finish11: 1 block/row resolves exact remaining 21 bits (11+10 bit LDS radix) on compacted cands[] (or seamlessly falls back
++//                in-place on GPU over src if cand_count > max_cand, preserving 100% HIP Graph compatibility & exactness on all ties).
++
++struct alignas(128) top_k_fast11_state {
++    uint32_t bin_t;
++    int      rank_rem;
++    int      gt_count;
++    int      cand_count;
++    int      overflow;
++};
++
++struct top_k_fast11_cand {
++    uint32_t key;
++    int32_t  col;
++};
++
++static __global__ void top_k_fast11_zero(int * __restrict__ ghist, top_k_fast11_state * __restrict__ states, int nrows) {
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    const int stride = gridDim.x * blockDim.x;
++    const int total = nrows * 2048;
++    for (int i = idx; i < total; i += stride) {
++        ghist[i] = 0;
++    }
++    for (int r = idx; r < nrows; r += stride) {
++        states[r] = { 0, 0, 0, 0, 0 };
++    }
++}
++
++static __global__ void top_k_fast11_hist(
++        const float * __restrict__ src,
++        int * __restrict__ ghist,
++        int ncols,
++        int blocks_per_row,
++        bool aligned4) {
++    const int row = blockIdx.x / blocks_per_row;
++    const int rb  = blockIdx.x % blocks_per_row;
++    const int tid = threadIdx.x;
++
++    __shared__ int h[2048];
++#pragma unroll
++    for (int i = tid; i < 2048; i += 256) {
++        h[i] = 0;
++    }
++    __syncthreads();
++
++    const float * rs = src + (size_t) row * ncols;
++    if (aligned4) {
++        const int n4     = ncols >> 2;
++        const int c4_per = (n4 + blocks_per_row - 1) / blocks_per_row;
++        const int c4_0   = rb * c4_per;
++        const int c4_1   = min(c4_0 + c4_per, n4);
++        const float4 * rs4 = (const float4 *) rs;
++        for (int i = c4_0 + tid; i < c4_1; i += 256) {
++            const float4 v = rs4[i];
++            atomicAdd(&h[top_k_float_to_ordered(v.x) >> 21], 1);
++            atomicAdd(&h[top_k_float_to_ordered(v.y) >> 21], 1);
++            atomicAdd(&h[top_k_float_to_ordered(v.z) >> 21], 1);
++            atomicAdd(&h[top_k_float_to_ordered(v.w) >> 21], 1);
++        }
++    } else {
++        const int c_per = (ncols + blocks_per_row - 1) / blocks_per_row;
++        const int c0    = rb * c_per;
++        const int c1    = min(c0 + c_per, ncols);
++        for (int c = c0 + tid; c < c1; c += 256) {
++            atomicAdd(&h[top_k_float_to_ordered(rs[c]) >> 21], 1);
++        }
++    }
++    __syncthreads();
++
++    int * gr = ghist + (size_t) row * 2048;
++#pragma unroll
++    for (int i = tid; i < 2048; i += 256) {
++        const int val = h[i];
++        if (val != 0) {
++            atomicAdd(&gr[i], val);
++        }
++    }
++}
++
++template <int NBINS>
++static __device__ __forceinline__ void top_k_fast11_scan_desc(
++        const int * hist, int tid, int rank_target, int & out_bin, int & out_rem, bool & out_found) {
++    constexpr int PER_T     = NBINS / 256;
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int nwarps    = 256 / warp_size;
++
++    int vals[PER_T];
++    int sum = 0;
++    const int base = (NBINS - 1) - tid * PER_T;
++#pragma unroll
++    for (int j = 0; j < PER_T; ++j) {
++        const int v = hist[base - j];
++        vals[j] = v;
++        sum += v;
++    }
++
++    const int warp = tid / warp_size;
++    const int lane = tid % warp_size;
++    int wsum = sum;
++#pragma unroll
++    for (int d = 1; d < warp_size; d <<= 1) {
++        const int up = __shfl_up(wsum, d, warp_size);
++        if (lane >= d) {
++            wsum += up;
++        }
++    }
++    __shared__ int wt[nwarps];
++    if (lane == warp_size - 1) {
++        wt[warp] = wsum;
++    }
++    __syncthreads();
++
++    if (warp == 0) {
++        int x = (lane < nwarps) ? wt[lane] : 0;
++#pragma unroll
++        for (int d = 1; d < nwarps; d <<= 1) {
++            const int up = __shfl_up(x, d, warp_size);
++            if (lane >= d) {
++                x += up;
++            }
++        }
++        if (lane < nwarps) {
++            wt[lane] = x;
++        }
++    }
++    __syncthreads();
++
++    const int before = (warp > 0 ? wt[warp - 1] : 0) + (wsum - sum);
++    out_found = false;
++    if (before < rank_target && before + sum >= rank_target) {
++        int rem = rank_target - before;
++#pragma unroll
++        for (int j = 0; j < PER_T; ++j) {
++            if (vals[j] >= rem) {
++                out_bin   = base - j;
++                out_rem   = rem;
++                out_found = true;
++                break;
++            }
++            rem -= vals[j];
++        }
++    }
++}
++
++static __global__ void top_k_fast11_select(
++        const int * __restrict__ ghist,
++        top_k_fast11_state * __restrict__ states,
++        int k) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int * gr = ghist + (size_t) row * 2048;
++
++    int bin = 0, rem = 0;
++    bool found = false;
++    top_k_fast11_scan_desc<2048>(gr, tid, k, bin, rem, found);
++    if (found) {
++        states[row].bin_t      = (uint32_t) bin;
++        states[row].rank_rem   = rem;
++        states[row].gt_count   = 0;
++        states[row].cand_count = 0;
++        states[row].overflow   = 0;
++    }
++}
++
++static __global__ void top_k_fast11_filter(
++        const float * __restrict__ src,
++        int * __restrict__ dst,
++        top_k_fast11_cand * __restrict__ cands,
++        top_k_fast11_state * __restrict__ states,
++        int ncols,
++        int k,
++        int blocks_per_row,
++        int max_cand,
++        bool aligned4) {
++    const int row = blockIdx.x / blocks_per_row;
++    const int rb  = blockIdx.x % blocks_per_row;
++    const int tid = threadIdx.x;
++
++    top_k_fast11_state * s = &states[row];
++    const uint32_t bin_t   = s->bin_t;
++    const float * rs       = src + (size_t) row * ncols;
++    int * rd               = dst + (size_t) row * k;
++    top_k_fast11_cand * rc = cands + (size_t) row * max_cand;
++
++    auto handle = [&](float fv, int col) {
++        const uint32_t key = top_k_float_to_ordered(fv);
++        const uint32_t b   = key >> 21;
++        if (b > bin_t) {
++            const int pos = atomicAdd(&s->gt_count, 1);
++            rd[pos] = col;
++        } else if (b == bin_t) {
++            const int cpos = atomicAdd(&s->cand_count, 1);
++            if (cpos < max_cand) {
++                rc[cpos] = { key, col };
++            } else {
++                s->overflow = 1;
++            }
++        }
++    };
++
++    if (aligned4) {
++        const int n4     = ncols >> 2;
++        const int c4_per = (n4 + blocks_per_row - 1) / blocks_per_row;
++        const int c4_0   = rb * c4_per;
++        const int c4_1   = min(c4_0 + c4_per, n4);
++        const float4 * rs4 = (const float4 *) rs;
++        for (int i = c4_0 + tid; i < c4_1; i += 256) {
++            const float4 v = rs4[i];
++            const int base = i << 2;
++            handle(v.x, base + 0);
++            handle(v.y, base + 1);
++            handle(v.z, base + 2);
++            handle(v.w, base + 3);
++        }
++    } else {
++        const int c_per = (ncols + blocks_per_row - 1) / blocks_per_row;
++        const int c0    = rb * c_per;
++        const int c1    = min(c0 + c_per, ncols);
++        for (int c = c0 + tid; c < c1; c += 256) {
++            handle(rs[c], c);
++        }
++    }
++}
++
++static __global__ void top_k_fast11_finish(
++        const float * __restrict__ src,
++        int * __restrict__ dst,
++        const top_k_fast11_cand * __restrict__ cands,
++        const top_k_fast11_state * __restrict__ states,
++        int ncols,
++        int k,
++        int max_cand) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++    const top_k_fast11_state s = states[row];
++
++    const int rank   = s.rank_rem;
++    const int gt_off = k - rank;
++    int * rd         = dst + (size_t) row * k;
++    const top_k_fast11_cand * rc = cands + (size_t) row * max_cand;
++    const float * rs = src + (size_t) row * ncols;
++    const bool ovf   = (s.overflow != 0);
++    const int ncand  = s.cand_count;
++
++    // Fast path: every candidate in bin_t fits into the remaining rank slots
++    if (!ovf && ncand <= rank) {
++        for (int i = tid; i < ncand; i += 256) {
++            rd[gt_off + i] = rc[i].col;
++        }
++        return;
++    }
++
++    __shared__ int      h[2048];
++    __shared__ uint32_t s_prefix;
++    __shared__ int      s_rank;
++    __shared__ int      s_out_cnt;
++
++    if (tid == 0) {
++        s_prefix  = s.bin_t << 21;
++        s_rank    = rank;
++        s_out_cnt = 0;
++    }
++
++    // Pass A: middle 11 bits [20..10]
++#pragma unroll
++    for (int i = tid; i < 2048; i += 256) {
++        h[i] = 0;
++    }
++    __syncthreads();
++
++    if (!ovf) {
++        for (int i = tid; i < ncand; i += 256) {
++            atomicAdd(&h[(rc[i].key >> 10) & 2047], 1);
++        }
++    } else {
++        for (int c = tid; c < ncols; c += 256) {
++            const uint32_t key = top_k_float_to_ordered(rs[c]);
++            if ((key >> 21) == s.bin_t) {
++                atomicAdd(&h[(key >> 10) & 2047], 1);
++            }
++        }
++    }
++    __syncthreads();
++
++    {
++        int bin = 0, rem = 0;
++        bool found = false;
++        top_k_fast11_scan_desc<2048>(h, tid, s_rank, bin, rem, found);
++        if (found) {
++            s_prefix |= (uint32_t) bin << 10;
++            s_rank = rem;
++        }
++    }
++    __syncthreads();
++
++    // Pass B: low 10 bits [9..0]
++    const uint32_t p22 = s_prefix;
++#pragma unroll
++    for (int i = tid; i < 1024; i += 256) {
++        h[i] = 0;
++    }
++    __syncthreads();
++
++    if (!ovf) {
++        for (int i = tid; i < ncand; i += 256) {
++            const uint32_t key = rc[i].key;
++            if ((key & 0xFFFFFC00U) == p22) {
++                atomicAdd(&h[key & 1023], 1);
++            }
++        }
++    } else {
++        for (int c = tid; c < ncols; c += 256) {
++            const uint32_t key = top_k_float_to_ordered(rs[c]);
++            if ((key & 0xFFFFFC00U) == p22) {
++                atomicAdd(&h[key & 1023], 1);
++            }
++        }
++    }
++    __syncthreads();
++
++    {
++        int bin = 0, rem = 0;
++        bool found = false;
++        top_k_fast11_scan_desc<1024>(h, tid, s_rank, bin, rem, found);
++        if (found) {
++            s_prefix |= (uint32_t) bin;
++            s_rank = rem;
++        }
++    }
++    __syncthreads();
++
++    const uint32_t thr     = s_prefix;
++    const int      tie_rem = s_rank;
++    const int      tie_off = k - tie_rem;
++
++    // 1) Strictly greater than exact 32-bit threshold within bin_t -> [gt_off .. tie_off)
++    if (!ovf) {
++        for (int i = tid; i < ncand; i += 256) {
++            if (rc[i].key > thr) {
++                const int pos = atomicAdd(&s_out_cnt, 1);
++                rd[gt_off + pos] = rc[i].col;
++            }
++        }
++    } else {
++        for (int c = tid; c < ncols; c += 256) {
++            const uint32_t key = top_k_float_to_ordered(rs[c]);
++            if ((key >> 21) == s.bin_t && key > thr) {
++                const int pos = atomicAdd(&s_out_cnt, 1);
++                rd[gt_off + pos] = c;
++            }
++        }
++    }
++    __syncthreads();
++
++    // 2) Exact ties == thr -> [tie_off .. k)
++    if (tid == 0) {
++        s_out_cnt = 0;
++    }
++    __syncthreads();
++
++    if (!ovf) {
++        for (int i = tid; i < ncand; i += 256) {
++            if (rc[i].key == thr) {
++                const int pos = atomicAdd(&s_out_cnt, 1);
++                if (pos < tie_rem) {
++                    rd[tie_off + pos] = rc[i].col;
++                }
++            }
++        }
++    } else {
++        for (int c = tid; c < ncols; c += 256) {
++            const uint32_t key = top_k_float_to_ordered(rs[c]);
++            if (key == thr) {
++                const int pos = atomicAdd(&s_out_cnt, 1);
++                if (pos < tie_rem) {
++                    rd[tie_off + pos] = c;
++                }
++            }
++        }
++    }
++}
++
++static void top_k_fast11_cuda(
++        ggml_cuda_pool & pool,
++        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
++    constexpr int BLOCK_SIZE = 256;
++    const int max_cand = (int) std::min<int64_t>(std::max<int64_t>(4096, (int64_t) k * 4), ncols);
++    const int blocks_per_row = (nrows <= 4)
++        ? (int) std::min<int64_t>(64, std::max<int64_t>(8, ((int64_t) ncols + 4095) / 4096))
++        : (int) std::min<int64_t>(16, std::max<int64_t>(1, ((int64_t) ncols + 8191) / 8192));
++
++    const size_t row_bytes = 2048 * sizeof(int) + (size_t) max_cand * sizeof(top_k_fast11_cand) + sizeof(top_k_fast11_state);
++    const int64_t chunk_nrows = ggml_cuda_chunk_nrows(row_bytes, nrows);
++
++    ggml_cuda_pool_alloc<top_k_fast11_state> states_alloc(pool, chunk_nrows);
++    ggml_cuda_pool_alloc<int>                ghist_alloc(pool, (size_t) chunk_nrows * 2048);
++    ggml_cuda_pool_alloc<top_k_fast11_cand>  cands_alloc(pool, (size_t) chunk_nrows * max_cand);
++
++    top_k_fast11_state * states = states_alloc.get();
++    int *                ghist  = ghist_alloc.get();
++    top_k_fast11_cand *  cands  = cands_alloc.get();
++
++    for (int64_t i = 0; i < nrows; i += chunk_nrows) {
++        const int iter_nrows = (int) std::min(chunk_nrows, nrows - i);
++        const bool aligned4  = (((uintptr_t) src % sizeof(float4)) == 0) && ((ncols % 4) == 0);
++        const int zero_blks  = std::min(64, (iter_nrows * 2048 + BLOCK_SIZE - 1) / BLOCK_SIZE);
++
++        top_k_fast11_zero<<<zero_blks, BLOCK_SIZE, 0, stream>>>(ghist, states, iter_nrows);
++        top_k_fast11_hist<<<blocks_per_row * iter_nrows, BLOCK_SIZE, 0, stream>>>(src, ghist, ncols, blocks_per_row, aligned4);
++        top_k_fast11_select<<<iter_nrows, BLOCK_SIZE, 0, stream>>>(ghist, states, k);
++        top_k_fast11_filter<<<blocks_per_row * iter_nrows, BLOCK_SIZE, 0, stream>>>(src, dst, cands, states, ncols, k, blocks_per_row, max_cand, aligned4);
++        top_k_fast11_finish<<<iter_nrows, BLOCK_SIZE, 0, stream>>>(src, dst, cands, states, ncols, k, max_cand);
++
++        src += (size_t) ncols * iter_nrows;
++        dst += (size_t) k     * iter_nrows;
++    }
++}
++
+ static void top_k_radix_cuda(
+         ggml_cuda_pool & pool,
+         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
++#ifdef GGML_USE_HIP
++    if (ncols >= 2048 && k >= 1 && k <= ncols) {
++        top_k_fast11_cuda(pool, src, dst, ncols, nrows, k, stream);
++        return;
++    }
++#endif
+     constexpr int BLOCK_SIZE = 256;
+     constexpr int RADIX_BITS = 8;
+     constexpr int NBINS = 1 << RADIX_BITS;

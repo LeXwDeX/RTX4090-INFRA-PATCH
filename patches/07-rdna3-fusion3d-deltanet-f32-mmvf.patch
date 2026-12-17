@@ -1,0 +1,741 @@
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -15,3 +15,17 @@
+ 
+ void ggml_cuda_op_dsv4_shexp_gate_mul_add(ggml_backend_cuda_context & ctx,
+         const ggml_tensor * mm_node, const ggml_tensor * mul_node, ggml_tensor * add_node);
++
++void ggml_cuda_op_dsv4_gdn_beta_alpha_gate(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * add_node, const ggml_tensor * mul_node,
++        const ggml_tensor * beta_view, ggml_tensor * gate_dst, ggml_tensor * beta_dst);
++
++void ggml_cuda_op_dsv4_rms_norm_mul_sigmoid_mul(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * rms_node, const ggml_tensor * mul_w_node,
++        const ggml_tensor * z_src, ggml_tensor * dst_node);
++
++void ggml_cuda_op_dsv4_ssm_conv4_transposed_silu(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src_t, const ggml_tensor * conv_w, ggml_tensor * silu_dst);
++
++void ggml_cuda_op_dsv4_cont_sigmoid_mul(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src_v, const ggml_tensor * x_src, ggml_tensor * dst_node);
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -633,3 +633,233 @@
+         default: GGML_ABORT("dsv4_shexp_gate_mul_add: unsupported nt=%lld", (long long)nt);
+     }
+ }
++
++// ---- Fusion 3E: DeltaNet alpha+dt -> softplus -> *ssm_a + beta -> sigmoid ----
++static __global__ void dsv4_gdn_beta_alpha_gate_f32(
++        const float * __restrict__ alpha,
++        const float * __restrict__ dt,
++        const float * __restrict__ ssm_a,
++        const float * __restrict__ beta,
++        float       * __restrict__ gate_dst,
++        float       * __restrict__ beta_dst,
++        const int64_t H, const int64_t T, const int64_t S,
++        const int64_t sa1, const int64_t sa2,
++        const int64_t sb1, const int64_t sb2, const int64_t sb3) {
++    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t total = H * T * S;
++    if (idx >= total) {
++        return;
++    }
++    const int64_t h  = idx % H;
++    const int64_t ts = idx / H;
++    const int64_t t  = ts % T;
++    const int64_t s  = ts / T;
++
++    const float a  = alpha[s * sa2 + t * sa1 + h];
++    const float x  = a + dt[h];
++    const float sp = (x > 20.0f) ? x : log1pf(expf(x));
++    gate_dst[idx]  = sp * ssm_a[h];
++
++    const float b  = beta[s * sb3 + t * sb2 + h * sb1];
++    beta_dst[idx]  = 1.0f / (1.0f + expf(-b));
++}
++
++void ggml_cuda_op_dsv4_gdn_beta_alpha_gate(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * add_node, const ggml_tensor * mul_node,
++        const ggml_tensor * beta_view, ggml_tensor * gate_dst, ggml_tensor * beta_dst) {
++    const bool s0_is_dt = (add_node->src[0]->ne[1] == 1 && add_node->src[0]->ne[2] == 1 && add_node->src[0]->ne[3] == 1 &&
++                           (add_node->src[1]->ne[1] > 1 || add_node->src[1]->ne[2] > 1 || add_node->src[1]->view_src != nullptr));
++    const ggml_tensor * dt    = s0_is_dt ? add_node->src[0] : add_node->src[1];
++    const ggml_tensor * alpha = s0_is_dt ? add_node->src[1] : add_node->src[0];
++    const ggml_tensor * ssm_a = (mul_node->src[0]->ne[1] == 1 && mul_node->src[0]->ne[2] == 1 && mul_node->src[0]->ne[3] == 1 &&
++                                 mul_node->src[0]->op == GGML_OP_NONE) ? mul_node->src[0] : mul_node->src[1];
++
++    const int64_t H = alpha->ne[0];
++    const int64_t T = alpha->ne[1];
++    const int64_t S = alpha->ne[2];
++    const int64_t sa1 = (int64_t)(alpha->nb[1] / sizeof(float));
++    const int64_t sa2 = (int64_t)(alpha->nb[2] / sizeof(float));
++    const int64_t sb1 = (int64_t)(beta_view->nb[1] / sizeof(float));
++    const int64_t sb2 = (int64_t)(beta_view->nb[2] / sizeof(float));
++    const int64_t sb3 = (int64_t)(beta_view->nb[3] / sizeof(float));
++
++    const int64_t total = H * T * S;
++    const int block_size = (total <= 64) ? 64 : 256;
++    const dim3 block_dims(block_size, 1, 1);
++    const dim3 grid_dims((total + block_size - 1) / block_size, 1, 1);
++    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    ggml_cuda_kernel_launch(dsv4_gdn_beta_alpha_gate_f32, lp,
++        (const float *) alpha->data,
++        (const float *) dt->data,
++        (const float *) ssm_a->data,
++        (const float *) beta_view->data,
++        (float *) gate_dst->data,
++        (float *) beta_dst->data,
++        H, T, S, sa1, sa2, sb1, sb2, sb3);
++}
++
++// ---- Fusion 3F: DeltaNet build_norm_gated (RMS_NORM(D=128) * w * sigmoid(strided z)) ----
++__launch_bounds__(128)
++static __global__ void dsv4_rms_norm_mul_sigmoid_mul_128_f32(
++        const float * __restrict__ x,
++        const float * __restrict__ w,
++        const char  * __restrict__ z_bytes,
++        float       * __restrict__ dst,
++        const int64_t H, const int64_t T, const int64_t S,
++        const size_t zb1, const size_t zb2, const size_t zb3,
++        const float eps) {
++    const int lane    = threadIdx.x;
++    const int warp_id = threadIdx.y;
++    const int64_t row = (int64_t) blockIdx.x * 4 + warp_id;
++    const int64_t nrows = H * T * S;
++    if (row >= nrows) {
++        return;
++    }
++    const int64_t h  = row % H;
++    const int64_t ts = row / H;
++    const int64_t t  = ts % T;
++    const int64_t s  = ts / T;
++
++    const float4 xv = reinterpret_cast<const float4 *>(x + row * 128)[lane];
++    const float4 wv = reinterpret_cast<const float4 *>(w)[lane];
++    const float4 zv = reinterpret_cast<const float4 *>(z_bytes + s * zb3 + t * zb2 + h * zb1)[lane];
++
++    float ss = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
++    ss = warp_reduce_sum<32, true>(ss);
++    const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
++
++    float4 out;
++    out.x = xv.x * inv * wv.x * (1.0f / (1.0f + expf(-zv.x)));
++    out.y = xv.y * inv * wv.y * (1.0f / (1.0f + expf(-zv.y)));
++    out.z = xv.z * inv * wv.z * (1.0f / (1.0f + expf(-zv.z)));
++    out.w = xv.w * inv * wv.w * (1.0f / (1.0f + expf(-zv.w)));
++    reinterpret_cast<float4 *>(dst + row * 128)[lane] = out;
++}
++
++void ggml_cuda_op_dsv4_rms_norm_mul_sigmoid_mul(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * rms_node, const ggml_tensor * mul_w_node,
++        const ggml_tensor * z_src, ggml_tensor * dst_node) {
++    const ggml_tensor * x = rms_node->src[0];
++    const ggml_tensor * w = (mul_w_node->src[0] == rms_node) ? mul_w_node->src[1] : mul_w_node->src[0];
++    float eps = 0.0f;
++    memcpy(&eps, rms_node->op_params, sizeof(float));
++
++    const int64_t H = x->ne[1];
++    const int64_t T = x->ne[2];
++    const int64_t S = x->ne[3];
++    const int64_t nrows = H * T * S;
++
++    const dim3 block_dims(32, 4, 1);
++    const dim3 grid_dims((nrows + 3) / 4, 1, 1);
++    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    ggml_cuda_kernel_launch(dsv4_rms_norm_mul_sigmoid_mul_128_f32, lp,
++        (const float *) x->data,
++        (const float *) w->data,
++        (const char  *) z_src->data,
++        (float       *) dst_node->data,
++        H, T, S, z_src->nb[1], z_src->nb[2], z_src->nb[3], eps);
++}
++
++// ---- Fusion 3G: DeltaNet CONT(transpose [C,L,S]->[L,C,S]) -> SSM_CONV(d_conv=4) -> SILU ----
++__launch_bounds__(256)
++static __global__ void dsv4_ssm_conv4_transposed_silu_f32(
++        const float * __restrict__ src_t,
++        const float * __restrict__ w,
++        float       * __restrict__ dst,
++        const int64_t C, const int64_t n_t,
++        const int64_t st_t, const int64_t st_s,
++        const int64_t ds1, const int64_t ds2) {
++    const int64_t c = (int64_t) blockIdx.x * 256 + threadIdx.x;
++    if (c >= C) {
++        return;
++    }
++    const int64_t s = blockIdx.y;
++    const float4 wv = reinterpret_cast<const float4 *>(w)[c];
++    const float * __restrict__ xs = src_t + s * st_s + c;
++    float * __restrict__ yd = dst + s * ds2 + c;
++
++    float x0 = xs[0 * st_t];
++    float x1 = xs[1 * st_t];
++    float x2 = xs[2 * st_t];
++    float x3 = xs[3 * st_t];
++
++    for (int64_t t = 0; t < n_t; ++t) {
++        const float v = fmaf(x3, wv.w, fmaf(x2, wv.z, fmaf(x1, wv.y, x0 * wv.x)));
++        yd[t * ds1] = v / (1.0f + expf(-v));
++        if (t + 1 < n_t) {
++            x0 = x1;
++            x1 = x2;
++            x2 = x3;
++            x3 = xs[(t + 4) * st_t];
++        }
++    }
++}
++
++void ggml_cuda_op_dsv4_ssm_conv4_transposed_silu(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src_t, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
++    const int64_t C   = src_t->ne[1];
++    const int64_t S   = src_t->ne[2];
++    const int64_t n_t = silu_dst->ne[1];
++    const int64_t st_t = (int64_t)(src_t->nb[0] / sizeof(float));
++    const int64_t st_s = (int64_t)(src_t->nb[2] / sizeof(float));
++    const int64_t ds1  = (int64_t)(silu_dst->nb[1] / sizeof(float));
++    const int64_t ds2  = (int64_t)(silu_dst->nb[2] / sizeof(float));
++
++    const dim3 block_dims(256, 1, 1);
++    const dim3 grid_dims((C + 255) / 256, S, 1);
++    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    ggml_cuda_kernel_launch(dsv4_ssm_conv4_transposed_silu_f32, lp,
++        (const float *) src_t->data,
++        (const float *) conv_w->data,
++        (float       *) silu_dst->data,
++        C, n_t, st_t, st_s, ds1, ds2);
++}
++
++// ---- Fusion 3H: QSA CONT(strided 3D view) -> SIGMOID -> MUL ----
++__launch_bounds__(256)
++static __global__ void dsv4_cont_sigmoid_mul_f32(
++        const char  * __restrict__ src_v_bytes,
++        const float * __restrict__ x,
++        float       * __restrict__ dst,
++        const int64_t D4, const int64_t H, const int64_t T,
++        const size_t nb1, const size_t nb2) {
++    const int64_t idx = (int64_t) blockIdx.x * 256 + threadIdx.x;
++    const int64_t total4 = D4 * H * T;
++    if (idx >= total4) {
++        return;
++    }
++    const int64_t d4 = idx % D4;
++    const int64_t ht = idx / D4;
++    const int64_t h  = ht % H;
++    const int64_t t  = ht / H;
++
++    const float4 xv = reinterpret_cast<const float4 *>(x)[idx];
++    const float4 gv = reinterpret_cast<const float4 *>(src_v_bytes + t * nb2 + h * nb1)[d4];
++    float4 out;
++    out.x = xv.x * (1.0f / (1.0f + expf(-gv.x)));
++    out.y = xv.y * (1.0f / (1.0f + expf(-gv.y)));
++    out.z = xv.z * (1.0f / (1.0f + expf(-gv.z)));
++    out.w = xv.w * (1.0f / (1.0f + expf(-gv.w)));
++    reinterpret_cast<float4 *>(dst)[idx] = out;
++}
++
++void ggml_cuda_op_dsv4_cont_sigmoid_mul(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * src_v, const ggml_tensor * x_src, ggml_tensor * dst_node) {
++    const int64_t D4 = src_v->ne[0] / 4;
++    const int64_t H  = src_v->ne[1];
++    const int64_t T  = src_v->ne[2];
++    const int64_t total4 = D4 * H * T;
++
++    const dim3 block_dims(256, 1, 1);
++    const dim3 grid_dims((total4 + 255) / 256, 1, 1);
++    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++
++    ggml_cuda_kernel_launch(dsv4_cont_sigmoid_mul_f32, lp,
++        (const char  *) src_v->data,
++        (const float *) x_src->data,
++        (float       *) dst_node->data,
++        D4, H, T, src_v->nb[1], src_v->nb[2]);
++}
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1223,8 +1223,26 @@
+                 ((reinterpret_cast<uintptr_t>(shexp->data) & 15) == 0) &&
+                 ((reinterpret_cast<uintptr_t>(moe->data)   & 15) == 0) &&
+                 ((reinterpret_cast<uintptr_t>(add->data)   & 15) == 0)) {
+-                int out_nodes[] = { node_idx + 3 };
+-                return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
++                auto dsv4_ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
++                    if (!a || !b || !a->buffer || !b->buffer || a->buffer != b->buffer) {
++                        return false;
++                    }
++                    const int64_t a0 = (int64_t) a->data;
++                    const int64_t a1 = a0 + (int64_t) std::max(ggml_nbytes(a), ggml_backend_buft_get_alloc_size(a->buffer->buft, a));
++                    const int64_t b0 = (int64_t) b->data;
++                    const int64_t b1 = b0 + (int64_t) std::max(ggml_nbytes(b), ggml_backend_buft_get_alloc_size(b->buffer->buft, b));
++                    return (b0 <= a0 && a0 < b1) || (a0 <= b0 && b0 < a1);
++                };
++                if (dsv4_ranges_overlap(add, w_sg) || dsv4_ranges_overlap(add, cur)) {
++                    return false;
++                }
++                if (dsv4_ranges_overlap(add, moe) && add->data != moe->data) {
++                    return false;
++                }
++                if (dsv4_ranges_overlap(add, shexp) && add->data != shexp->data) {
++                    return false;
++                }
++                return true;
+             }
+         }
+         return false;
+@@ -2081,6 +2099,244 @@
+     }
+ }
+ 
++
++static bool ggml_cuda_dsv4_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
++    if (!a || !b || !a->buffer || !b->buffer || a->buffer != b->buffer) {
++        return false;
++    }
++    const int64_t a0 = (int64_t) a->data;
++    const int64_t a1 = a0 + (int64_t) std::max(ggml_nbytes(a), ggml_backend_buft_get_alloc_size(a->buffer->buft, a));
++    const int64_t b0 = (int64_t) b->data;
++    const int64_t b1 = b0 + (int64_t) std::max(ggml_nbytes(b), ggml_backend_buft_get_alloc_size(b->buffer->buft, b));
++    return (b0 <= a0 && a0 < b1) || (a0 <= b0 && b0 < a1);
++}
++
++// 3E: DeltaNet alpha+dt -> softplus -> *ssm_a -> reshape + view(beta) -> sigmoid
++static int ggml_cuda_try_fuse_gdn_beta_alpha(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (i + 5 >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * n0 = cgraph->nodes[i];
++    const ggml_tensor * n1 = cgraph->nodes[i + 1];
++    const ggml_tensor * n2 = cgraph->nodes[i + 2];
++    const ggml_tensor * n3 = cgraph->nodes[i + 3];
++    const ggml_tensor * n4 = cgraph->nodes[i + 4];
++    const ggml_tensor * n5 = cgraph->nodes[i + 5];
++    if (n0->op != GGML_OP_ADD || n1->op != GGML_OP_UNARY || n2->op != GGML_OP_MUL ||
++        n3->op != GGML_OP_RESHAPE || n4->op != GGML_OP_VIEW || n5->op != GGML_OP_UNARY) {
++        return 0;
++    }
++    if (ggml_get_unary_op(n1) != GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(n5) != GGML_UNARY_OP_SIGMOID) {
++        return 0;
++    }
++    if (n1->src[0] != n0 || (n2->src[0] != n1 && n2->src[1] != n1) || n3->src[0] != n2 || n5->src[0] != n4) {
++        return 0;
++    }
++    const ggml_op ops6[6] = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY };
++    const int outs3[3] = { i + 3, i + 4, i + 5 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 6, ops6, outs3, 3)) {
++        return 0;
++    }
++    const bool s0_is_dt = (n0->src[0]->ne[1] == 1 && n0->src[0]->ne[2] == 1 && n0->src[0]->ne[3] == 1 &&
++                           (n0->src[1]->ne[1] > 1 || n0->src[1]->ne[2] > 1 || n0->src[1]->view_src != nullptr));
++    const ggml_tensor * dt    = s0_is_dt ? n0->src[0] : n0->src[1];
++    const ggml_tensor * alpha = s0_is_dt ? n0->src[1] : n0->src[0];
++    const ggml_tensor * ssm_a = (n2->src[0] == n1) ? n2->src[1] : n2->src[0];
++
++    if (alpha->type != GGML_TYPE_F32 || dt->type != GGML_TYPE_F32 || ssm_a->type != GGML_TYPE_F32 ||
++        n4->type != GGML_TYPE_F32 || n2->type != GGML_TYPE_F32 || n5->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    if (alpha->nb[0] != sizeof(float) || alpha->ne[3] != 1 || !ggml_are_same_shape(alpha, n0) || !ggml_are_same_shape(alpha, n2)) {
++        return 0;
++    }
++    if (dt->ne[0] != alpha->ne[0] || dt->ne[1] != 1 || dt->ne[2] != 1 || dt->ne[3] != 1 || !ggml_is_contiguous(dt)) {
++        return 0;
++    }
++    if (ssm_a->ne[0] != alpha->ne[0] || ssm_a->ne[1] != 1 || ssm_a->ne[2] != 1 || ssm_a->ne[3] != 1 || !ggml_is_contiguous(ssm_a)) {
++        return 0;
++    }
++    if (n4->ne[0] != 1 || n4->ne[1] != alpha->ne[0] || n4->ne[2] != alpha->ne[1] || n4->ne[3] != alpha->ne[2] ||
++        (n4->nb[1] % sizeof(float)) != 0 || (n4->nb[2] % sizeof(float)) != 0 || (n4->nb[3] % sizeof(float)) != 0) {
++        return 0;
++    }
++    if (!ggml_is_contiguous(n2) || !ggml_is_contiguous(n5) || n3->data != n2->data) {
++        return 0;
++    }
++    if (ggml_cuda_dsv4_ranges_overlap(n2, n5) ||
++        ggml_cuda_dsv4_ranges_overlap(n2, alpha) || ggml_cuda_dsv4_ranges_overlap(n2, dt) ||
++        ggml_cuda_dsv4_ranges_overlap(n2, ssm_a) || ggml_cuda_dsv4_ranges_overlap(n2, n4) ||
++        ggml_cuda_dsv4_ranges_overlap(n5, alpha) || ggml_cuda_dsv4_ranges_overlap(n5, dt) ||
++        ggml_cuda_dsv4_ranges_overlap(n5, ssm_a) || ggml_cuda_dsv4_ranges_overlap(n5, n4)) {
++        return 0;
++    }
++    ggml_cuda_op_dsv4_gdn_beta_alpha_gate(*cuda_ctx, n0, n2, n4, cgraph->nodes[i + 2], cgraph->nodes[i + 5]);
++    return 5;
++}
++
++// 3F: DeltaNet build_norm_gated: RMS_NORM(D=128) -> MUL(w) -> [0..2 VIEW/RESHAPE] -> UNARY(SIGMOID)(z) -> MUL
++static int ggml_cuda_try_fuse_gdn_norm_gated(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM || i + 3 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL) {
++        return 0;
++    }
++    const int dev = ggml_cuda_get_device();
++    if (ggml_cuda_info().devices[dev].warp_size != 32) {
++        return 0;
++    }
++    int n_views = 0;
++    while (n_views < 2 && i + 2 + n_views < cgraph->n_nodes &&
++           (cgraph->nodes[i + 2 + n_views]->op == GGML_OP_VIEW || cgraph->nodes[i + 2 + n_views]->op == GGML_OP_RESHAPE)) {
++        n_views++;
++    }
++    const int idx_sig = i + 2 + n_views;
++    const int idx_mul = i + 3 + n_views;
++    if (idx_mul >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * rms   = cgraph->nodes[i];
++    const ggml_tensor * mul_w = cgraph->nodes[i + 1];
++    const ggml_tensor * sig   = cgraph->nodes[idx_sig];
++    ggml_tensor       * mul_g = cgraph->nodes[idx_mul];
++    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul_g->op != GGML_OP_MUL) {
++        return 0;
++    }
++    if ((mul_w->src[0] != rms && mul_w->src[1] != rms) ||
++        !((mul_g->src[0] == mul_w && mul_g->src[1] == sig) || (mul_g->src[0] == sig && mul_g->src[1] == mul_w))) {
++        return 0;
++    }
++    ggml_op ops[6];
++    for (int k = 0; k <= 3 + n_views; ++k) {
++        ops[k] = cgraph->nodes[i + k]->op;
++    }
++    int outs_f[3];
++    int n_outs_f = 0;
++    for (int v = 0; v < n_views; ++v) {
++        outs_f[n_outs_f++] = i + 2 + v;
++    }
++    outs_f[n_outs_f++] = idx_mul;
++    if (!ggml_can_fuse_subgraph(cgraph, i, 4 + n_views, ops, outs_f, n_outs_f)) {
++        return 0;
++    }
++    const ggml_tensor * x = rms->src[0];
++    const ggml_tensor * w = (mul_w->src[0] == rms) ? mul_w->src[1] : mul_w->src[0];
++    const ggml_tensor * z = sig->src[0];
++    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 || mul_g->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    if (x->ne[0] != 128 || !ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(mul_g)) {
++        return 0;
++    }
++    if (w->ne[0] != 128 || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1) {
++        return 0;
++    }
++    if (!ggml_are_same_shape(x, z) || !ggml_are_same_shape(x, mul_g) || z->nb[0] != sizeof(float) ||
++        (z->nb[1] & 15) != 0 || (z->nb[2] & 15) != 0 || (z->nb[3] & 15) != 0 ||
++        ((reinterpret_cast<uintptr_t>(x->data) & 15) != 0) ||
++        ((reinterpret_cast<uintptr_t>(w->data) & 15) != 0) ||
++        ((reinterpret_cast<uintptr_t>(z->data) & 15) != 0) ||
++        ((reinterpret_cast<uintptr_t>(mul_g->data) & 15) != 0)) {
++        return 0;
++    }
++    if (ggml_cuda_dsv4_ranges_overlap(mul_g, w) || ggml_cuda_dsv4_ranges_overlap(mul_g, z)) {
++        return 0;
++    }
++    if (ggml_cuda_dsv4_ranges_overlap(mul_g, x) && mul_g->data != x->data) {
++        return 0;
++    }
++    ggml_cuda_op_dsv4_rms_norm_mul_sigmoid_mul(*cuda_ctx, rms, mul_w, z, mul_g);
++    return 3 + n_views;
++}
++
++// 3G: DeltaNet CONT(transpose [C,L,S]->[L,C,S]) -> SSM_CONV(d_conv=4) -> UNARY(SILU)
++static int ggml_cuda_try_fuse_cont_ssm_conv_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (i + 2 >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * cont = cgraph->nodes[i];
++    const ggml_tensor * conv = cgraph->nodes[i + 1];
++    ggml_tensor       * silu = cgraph->nodes[i + 2];
++    if (cont->op != GGML_OP_CONT || conv->op != GGML_OP_SSM_CONV ||
++        silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
++        return 0;
++    }
++    if (conv->src[0] != cont || silu->src[0] != conv) {
++        return 0;
++    }
++    const ggml_op ops3[3] = { GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY };
++    const int out_idx = i + 2;
++    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1)) {
++        return 0;
++    }
++    const ggml_tensor * src_t = cont->src[0];
++    const ggml_tensor * w     = conv->src[1];
++    if (src_t->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    if (w->ne[0] != 4 || !ggml_is_contiguous(w) || ((reinterpret_cast<uintptr_t>(w->data) & 15) != 0)) {
++        return 0;
++    }
++    if (src_t->ne[3] != 1 || src_t->nb[1] != sizeof(float) ||
++        (src_t->nb[0] % sizeof(float)) != 0 || (src_t->nb[2] % sizeof(float)) != 0 ||
++        src_t->ne[0] != cont->ne[0] || src_t->ne[1] != cont->ne[1] || src_t->ne[2] != cont->ne[2] ||
++        w->ne[1] != src_t->ne[1] || silu->ne[0] != src_t->ne[1] ||
++        silu->ne[1] != src_t->ne[0] - 3 || silu->ne[2] != src_t->ne[2] ||
++        silu->ne[1] < 1 || !ggml_is_contiguous(silu)) {
++        return 0;
++    }
++    if (ggml_cuda_dsv4_ranges_overlap(silu, src_t) || ggml_cuda_dsv4_ranges_overlap(silu, w) ||
++        (src_t->view_src && ggml_cuda_dsv4_ranges_overlap(silu, src_t->view_src))) {
++        return 0;
++    }
++    ggml_cuda_op_dsv4_ssm_conv4_transposed_silu(*cuda_ctx, src_t, w, silu);
++    return 2;
++}
++
++// 3H: QSA CONT(strided 3D view) -> UNARY(SIGMOID) -> MUL
++static int ggml_cuda_try_fuse_cont_sigmoid_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (i + 2 >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * cont = cgraph->nodes[i];
++    const ggml_tensor * sig  = cgraph->nodes[i + 1];
++    ggml_tensor       * mul  = cgraph->nodes[i + 2];
++    if (cont->op != GGML_OP_CONT || sig->op != GGML_OP_UNARY ||
++        ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL) {
++        return 0;
++    }
++    if (sig->src[0] != cont || (mul->src[0] != sig && mul->src[1] != sig)) {
++        return 0;
++    }
++    const ggml_op ops3[3] = { GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL };
++    const int out_idx = i + 2;
++    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1)) {
++        return 0;
++    }
++    const ggml_tensor * src_v = cont->src[0];
++    const ggml_tensor * x     = (mul->src[0] == sig) ? mul->src[1] : mul->src[0];
++    if (src_v->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    if (src_v->ne[3] != 1 || src_v->nb[0] != sizeof(float) || (src_v->ne[0] % 4) != 0 ||
++        (src_v->nb[1] & 15) != 0 || (src_v->nb[2] & 15) != 0 ||
++        ggml_nelements(src_v) != ggml_nelements(cont) ||
++        !ggml_are_same_shape(x, sig) || !ggml_are_same_shape(x, mul) ||
++        !ggml_is_contiguous(x) || !ggml_is_contiguous(mul) ||
++        ((reinterpret_cast<uintptr_t>(src_v->data) & 15) != 0) ||
++        ((reinterpret_cast<uintptr_t>(x->data) & 15) != 0) ||
++        ((reinterpret_cast<uintptr_t>(mul->data) & 15) != 0)) {
++        return 0;
++    }
++    if (ggml_cuda_dsv4_ranges_overlap(mul, src_v) ||
++        (src_v->view_src && ggml_cuda_dsv4_ranges_overlap(mul, src_v->view_src))) {
++        return 0;
++    }
++    if (ggml_cuda_dsv4_ranges_overlap(mul, x) && mul->data != x->data) {
++        return 0;
++    }
++    ggml_cuda_op_dsv4_cont_sigmoid_mul(*cuda_ctx, src_v, x, mul);
++    return 2;
++}
++
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+@@ -2566,6 +2822,10 @@
+         return 2;
+     }
+ 
++    if (int n = ggml_cuda_try_fuse_gdn_norm_gated(cuda_ctx, cgraph, i)) {
++        return n;
++    }
++
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+         ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+         return 1;
+@@ -2613,6 +2873,21 @@
+         return 2;
+     }
+ 
++    if (node->op == GGML_OP_ADD) {
++        if (int n = ggml_cuda_try_fuse_gdn_beta_alpha(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++
++    if (node->op == GGML_OP_CONT) {
++        if (int n = ggml_cuda_try_fuse_cont_ssm_conv_silu(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++        if (int n = ggml_cuda_try_fuse_cont_sigmoid_mul(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { GGML_UNARY_OP_SIGMOID })) {
+         ggml_cuda_op_dsv4_shexp_gate_mul_add(*cuda_ctx, node, cgraph->nodes[i + 2], cgraph->nodes[i + 3]);
+         return 3;
+@@ -2696,6 +2971,65 @@
+             cgraph->nodes[i + 3]->op == GGML_OP_ADD) {
+             add_alloc_deps(i, i + 3);
+         }
++        // 3E: DeltaNet alpha+dt -> softplus -> *ssm_a -> reshape + view(beta) -> sigmoid
++        if (i + 5 < cgraph->n_nodes &&
++            cgraph->nodes[i]->op == GGML_OP_ADD &&
++            cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
++            cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
++            cgraph->nodes[i + 3]->op == GGML_OP_RESHAPE &&
++            cgraph->nodes[i + 4]->op == GGML_OP_VIEW &&
++            cgraph->nodes[i + 5]->op == GGML_OP_UNARY) {
++            add_alloc_deps(i, i + 2);
++            add_alloc_deps(i, i + 5);
++            ggml_tensor * gate_out = cgraph->nodes[i + 2];
++            ggml_tensor * beta_out = cgraph->nodes[i + 5];
++            params->add_alloc_dep(params->user_data, gate_out, beta_out);
++            for (int s_i = 0; s_i < 2; ++s_i) {
++                ggml_tensor * src = cgraph->nodes[i]->src[s_i];
++                if (src && src->view_src) {
++                    params->add_alloc_dep(params->user_data, src->view_src, gate_out);
++                    params->add_alloc_dep(params->user_data, src->view_src, beta_out);
++                }
++            }
++            if (cgraph->nodes[i + 4]->src[0]) {
++                params->add_alloc_dep(params->user_data, cgraph->nodes[i + 4]->src[0], gate_out);
++                params->add_alloc_dep(params->user_data, cgraph->nodes[i + 4]->src[0], beta_out);
++            }
++        }
++        // 3F: DeltaNet RMS_NORM -> MUL(w) -> [0..2 VIEW/RESHAPE] -> UNARY(SIGMOID) -> MUL
++        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes &&
++            cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
++            int nv = 0;
++            while (nv < 2 && i + 2 + nv < cgraph->n_nodes &&
++                   (cgraph->nodes[i + 2 + nv]->op == GGML_OP_VIEW || cgraph->nodes[i + 2 + nv]->op == GGML_OP_RESHAPE)) {
++                nv++;
++            }
++            if (i + 3 + nv < cgraph->n_nodes &&
++                cgraph->nodes[i + 2 + nv]->op == GGML_OP_UNARY &&
++                cgraph->nodes[i + 3 + nv]->op == GGML_OP_MUL) {
++                add_alloc_deps(i, i + 3 + nv);
++                ggml_tensor * z = cgraph->nodes[i + 2 + nv]->src[0];
++                ggml_tensor * dst = cgraph->nodes[i + 3 + nv];
++                for (int hops = 0; hops < 4 && z; ++hops) {
++                    params->add_alloc_dep(params->user_data, z, dst);
++                    z = z->view_src;
++                }
++            }
++        }
++        // 3G & 3H: CONT -> (SSM_CONV -> UNARY(SILU) | UNARY(SIGMOID) -> MUL)
++        if (cgraph->nodes[i]->op == GGML_OP_CONT && i + 2 < cgraph->n_nodes) {
++            const ggml_op o1 = cgraph->nodes[i + 1]->op;
++            const ggml_op o2 = cgraph->nodes[i + 2]->op;
++            if ((o1 == GGML_OP_SSM_CONV && o2 == GGML_OP_UNARY) ||
++                (o1 == GGML_OP_UNARY && o2 == GGML_OP_MUL)) {
++                add_alloc_deps(i, i + 2);
++                ggml_tensor * sv = cgraph->nodes[i]->src[0];
++                for (int hops = 0; hops < 4 && sv; ++hops) {
++                    params->add_alloc_dep(params->user_data, sv, cgraph->nodes[i + 2]);
++                    sv = sv->view_src;
++                }
++            }
++        }
+         // Keep inputs alive across fused QSA GET_ROWS + RESHAPE (+ FILL) + LIGHTNING_INDEXER chains
+         if (cgraph->nodes[i]->op == GGML_OP_GET_ROWS) {
+             if (i + 3 < cgraph->n_nodes &&
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -666,6 +666,78 @@
+         }
+     }
+ }
++
++// RDNA3 F32 coop MMVF (K >= 1024, ncols_dst <= 4): 4 waves/row, 128-bit float4,
++// dual FMA accumulators, 0 startup barrier, 1 single __syncthreads() across all B.
++template <int ncols_dst, int nwarps>
++__launch_bounds__(32 * nwarps)
++static __global__ void mul_mat_vec_f32_rdna3_coop(
++        const float * __restrict__ x_ptr,
++        const float * __restrict__ y_ptr,
++        float       * __restrict__ dst_ptr,
++        const int ncols4, const int nrows,
++        const int stride_row, const int stride_col_y, const int stride_col_dst,
++        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
++        const uint3 sample_ratio,  const int stride_sample_x,  const int stride_sample_y,  const int stride_sample_dst) {
++    const int row  = blockIdx.x;
++    const int tid  = threadIdx.x;
++    const int wid  = tid >> 5;
++    const int lane = tid & 31;
++
++    const int channel_dst = blockIdx.y;
++    const int sample_dst  = blockIdx.z;
++    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
++    const int channel_y   = channel_dst;
++    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
++    const int sample_y    = sample_dst;
++
++    const float4 * __restrict__ x = reinterpret_cast<const float4 *>(
++        x_ptr + int64_t(sample_x) * stride_sample_x + int64_t(channel_x) * stride_channel_x + int64_t(row) * stride_row);
++    const float * __restrict__ y = y_ptr
++        + int64_t(sample_y) * stride_sample_y + int64_t(channel_y) * stride_channel_y;
++    float * __restrict__ dst = dst_ptr
++        + int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst;
++
++    float sum0[ncols_dst];
++    float sum1[ncols_dst];
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++        sum0[j] = 0.0f;
++        sum1[j] = 0.0f;
++    }
++
++    for (int col4 = tid; col4 < ncols4; col4 += 32 * nwarps) {
++        const float4 xv = x[col4];
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            const float4 yv = reinterpret_cast<const float4 *>(y + int64_t(j) * stride_col_y)[col4];
++            sum0[j] = fmaf(xv.x, yv.x, sum0[j]);
++            sum1[j] = fmaf(xv.y, yv.y, sum1[j]);
++            sum0[j] = fmaf(xv.z, yv.z, sum0[j]);
++            sum1[j] = fmaf(xv.w, yv.w, sum1[j]);
++        }
++    }
++
++    __shared__ float sbuf[ncols_dst][nwarps];
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++        const float s = warp_reduce_sum<32, true>(sum0[j] + sum1[j]);
++        if (lane == 0) {
++            sbuf[j][wid] = s;
++        }
++    }
++    __syncthreads();
++
++    if (wid == 0 && lane < ncols_dst) {
++        float val = 0.0f;
++#pragma unroll
++        for (int w = 0; w < nwarps; ++w) {
++            val += sbuf[lane][w];
++        }
++        dst[int64_t(lane) * stride_col_dst + row] = val;
++    }
++    GGML_UNUSED(nrows);
++}
+ #endif // GGML_USE_HIP
+ 
+ template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>
+@@ -776,6 +848,28 @@
+             }
+         }
+     }
++    if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, float> && !is_multi_token_id && ncols_dst <= 4) {
++        const int cc = ggml_cuda_info().devices[device].cc;
++        const bool any_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
++                                fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
++        if (GGML_CUDA_CC_IS_RDNA3_0(cc) && warp_size == 32 && ids == nullptr && !any_fusion &&
++            ncols >= 1024 && (ncols % 4 == 0) && (stride_row % 4 == 0) && (stride_col_y % 4 == 0) &&
++            (stride_channel_x % 4 == 0) && (stride_channel_y % 4 == 0) &&
++            (stride_sample_x % 4 == 0) && (stride_sample_y % 4 == 0) &&
++            ((reinterpret_cast<uintptr_t>(x) & 15) == 0) &&
++            ((reinterpret_cast<uintptr_t>(y) & 15) == 0)) {
++            constexpr int nwarps = 4;
++            const dim3 block_dims_r3(32 * nwarps, 1, 1);
++            const dim3 block_nums_r3(nrows, nchannels_dst, nsamples_or_ntokens);
++            const ggml_cuda_kernel_launch_params lp = {block_nums_r3, block_dims_r3, 0, stream};
++            ggml_cuda_kernel_launch(mul_mat_vec_f32_rdna3_coop<ncols_dst, nwarps>, lp,
++                x, y, dst, (int)(ncols / 4), (int)nrows,
++                (int)stride_row, (int)stride_col_y, (int)stride_col_dst,
++                channel_ratio_fd, (int)stride_channel_x, (int)stride_channel_y, (int)stride_channel_dst,
++                sample_ratio_fd,  (int)stride_sample_x,  (int)stride_sample_y,  (int)stride_sample_dst);
++            return;
++        }
++    }
+ #endif // GGML_USE_HIP
+ 
+     int64_t block_size_best = warp_size;

@@ -1,0 +1,26 @@
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -356,7 +356,11 @@
+     int wsum = sum;
+ #pragma unroll
+     for (int d = 1; d < warp_size; d <<= 1) {
++        #ifdef GGML_USE_HIP
+         const int up = __shfl_up(wsum, d, warp_size);
++#else
++        const int up = __shfl_up_sync(0xffffffffu, wsum, d, warp_size);
++#endif
+         if (lane >= d) {
+             wsum += up;
+         }
+@@ -371,7 +375,11 @@
+         int x = (lane < nwarps) ? wt[lane] : 0;
+ #pragma unroll
+         for (int d = 1; d < nwarps; d <<= 1) {
++            #ifdef GGML_USE_HIP
+             const int up = __shfl_up(x, d, warp_size);
++#else
++            const int up = __shfl_up_sync(0xffffffffu, x, d, warp_size);
++#endif
+             if (lane >= d) {
+                 x += up;
+             }

@@ -1,0 +1,41 @@
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -185,7 +185,13 @@
+             auto tool_call_body = tool_choice + p.token("</tool_call>") + p.space();
+             p.rule("tool-call", p.token("<tool_call>") + p.literal("\n") + tool_call_body);
+ 
+-            tool_calls |= p.trigger_rule("tool-calls", p.token("<tool_call>"), p.literal("\n") + tool_call_body + more);
++            if (is_qwen3_coder || inputs.has_continuation()) {
++                tool_calls |= p.trigger_rule("tool-calls", p.token("<tool_call>"), p.literal("\n") + tool_call_body + more);
++            } else {
++                // Qwen4/Qwen3.5/StepFun only trigger on the single special token <tool_call>;
++                // 2-arg trigger_rule emits `root ::= tool-calls` for lazy token-triggered grammar + backend sampling.
++                tool_calls |= p.trigger_rule("tool-calls", p.token("<tool_call>") + p.literal("\n") + tool_call_body + more);
++            }
+ 
+             // The templates separate content from the tool calls with one or two newlines,
+             // stop the content before them
+@@ -199,10 +205,20 @@
+     });
+ 
+     if (include_grammar) {
+-        // The grammar scans for the triggers itself, so the sampler runs it from the first token
+-        data.grammar_lazy = false;
++        const bool auto_tools = !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
++        if (is_qwen3_coder || inputs.has_continuation()) {
++            // The grammar scans for the triggers itself, so the sampler runs it from the first token
++            data.grammar_lazy = false;
++        } else {
++            data.grammar_lazy = auto_tools;
++            if (data.grammar_lazy) {
++                data.grammar_triggers = {
++                    { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<tool_call>" },
++                };
++            }
++        }
+         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+-            data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
++            data.parser.build_grammar(builder, auto_tools);
+         });
+     }
+ 

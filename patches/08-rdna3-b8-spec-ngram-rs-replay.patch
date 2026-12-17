@@ -1,0 +1,182 @@
+--- a/common/common.h
++++ b/common/common.h
+@@ -416,16 +416,37 @@
+     }
+ 
+     uint32_t need_n_rs_seq() const {
+-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
+-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+-        });
+-
+-        return needs_rs_seq ? draft.n_max : 0u;
++        uint32_t n_rs = 0u;
++        for (const auto t : types) {
++            switch (t) {
++                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
++                case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
++                    n_rs = std::max(n_rs, (uint32_t) std::max(0, draft.n_max));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
++                    n_rs = std::max(n_rs, (uint32_t) std::max(0, ngram_mod.n_max));
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
++                    n_rs = std::max(n_rs, (uint32_t) ngram_simple.size_m);
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
++                    n_rs = std::max(n_rs, (uint32_t) ngram_map_k.size_m);
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
++                    n_rs = std::max(n_rs, (uint32_t) ngram_map_k4v.size_m);
++                    break;
++                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
++                    n_rs = std::max(n_rs, 8u);
++                    break;
++                default:
++                    break;
++            }
++        }
++        return n_rs;
+     }
+ };
+ 
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -424,15 +424,6 @@
+     }
+ 
+     for (int col8 = lane; col8 < ncols8; col8 += 32) {
+-        float4 y0[ncols_dst];
+-        float4 y1[ncols_dst];
+-#pragma unroll
+-        for (int j = 0; j < ncols_dst; ++j) {
+-            const float4 * yj = reinterpret_cast<const float4 *>(lo + int64_t(j) * stride_col_lo);
+-            y0[j] = yj[2 * col8 + 0];
+-            y1[j] = yj[2 * col8 + 1];
+-        }
+-
+         uint4 xv[DSV4_HC];
+ #pragma unroll
+         for (int ih = 0; ih < DSV4_HC; ++ih) {
+@@ -441,10 +432,13 @@
+         }
+ 
+ #pragma unroll
+-        for (int ih = 0; ih < DSV4_HC; ++ih) {
++        for (int j = 0; j < ncols_dst; ++j) {
++            const float4 * yj = reinterpret_cast<const float4 *>(lo + int64_t(j) * stride_col_lo);
++            const float4 y0 = yj[2 * col8 + 0];
++            const float4 y1 = yj[2 * col8 + 1];
+ #pragma unroll
+-            for (int j = 0; j < ncols_dst; ++j) {
+-                dsv4_bf16x8_fma_dual(xv[ih], y0[j], y1[j], a0[ih][j], a1[ih][j]);
++            for (int ih = 0; ih < DSV4_HC; ++ih) {
++                dsv4_bf16x8_fma_dual(xv[ih], y0, y1, a0[ih][j], a1[ih][j]);
+             }
+         }
+     }
+@@ -516,6 +510,10 @@
+         case 2: launch(std::integral_constant<int, 2>{}); break;
+         case 3: launch(std::integral_constant<int, 3>{}); break;
+         case 4: launch(std::integral_constant<int, 4>{}); break;
++        case 5: launch(std::integral_constant<int, 5>{}); break;
++        case 6: launch(std::integral_constant<int, 6>{}); break;
++        case 7: launch(std::integral_constant<int, 7>{}); break;
++        case 8: launch(std::integral_constant<int, 8>{}); break;
+         default: GGML_ABORT("dsv4_mm_bf16_hc_pre: unsupported n_tokens=%lld", (long long)n_tokens);
+     }
+ #else
+@@ -630,6 +628,10 @@
+         case 2: launch(std::integral_constant<int, 2>{}); break;
+         case 3: launch(std::integral_constant<int, 3>{}); break;
+         case 4: launch(std::integral_constant<int, 4>{}); break;
++        case 5: launch(std::integral_constant<int, 5>{}); break;
++        case 6: launch(std::integral_constant<int, 6>{}); break;
++        case 7: launch(std::integral_constant<int, 7>{}); break;
++        case 8: launch(std::integral_constant<int, 8>{}); break;
+         default: GGML_ABORT("dsv4_shexp_gate_mul_add: unsupported nt=%lld", (long long)nt);
+     }
+ }
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1212,7 +1212,7 @@
+             if (w_sg->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 &&
+                 shexp->type == GGML_TYPE_F32 && moe->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+                 w_sg->ne[1] == 1 && w_sg->ne[2] == 1 && w_sg->ne[3] == 1 &&
+-                cur->ne[2] == 1 && cur->ne[3] == 1 && cur->ne[1] >= 1 && cur->ne[1] <= 4 &&
++                cur->ne[2] == 1 && cur->ne[3] == 1 && cur->ne[1] >= 1 && cur->ne[1] <= 8 &&
+                 shexp->ne[0] > 1 && shexp->ne[1] == cur->ne[1] && shexp->ne[2] == 1 && shexp->ne[3] == 1 &&
+                 ggml_are_same_shape(shexp, moe) && ggml_are_same_shape(shexp, add) &&
+                 (w_sg->ne[0] % 4 == 0) && (add->ne[0] % 4 == 0) &&
+@@ -1268,7 +1268,7 @@
+             w_up->type == GGML_TYPE_BF16 && lo->type == GGML_TYPE_F32 &&
+             xn->type == GGML_TYPE_F32 && hc_pre->type == GGML_TYPE_F32 &&
+             w_up->ne[2] == 1 && w_up->ne[3] == 1 && lo->ne[2] == 1 && lo->ne[3] == 1 &&
+-            xn->ne[1] == 4 && xn->ne[2] >= 1 && xn->ne[2] <= 4 && lo->ne[1] == xn->ne[2] &&
++            xn->ne[1] == 4 && xn->ne[2] >= 1 && xn->ne[2] <= 8 && lo->ne[1] == xn->ne[2] &&
+             w_up->ne[1] == xn->ne[0] * 4 && w_up->ne[0] % 8 == 0 && w_up->ne[0] <= 512 &&
+             ggml_is_contiguous(w_up) && ggml_is_contiguous(lo) && ggml_is_contiguous(resh) &&
+             ((reinterpret_cast<uintptr_t>(w_up->data) & 15) == 0) &&
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -683,6 +683,18 @@
+             lightning_indexer_kernel_vec_smallb_128x4<WARPS_PER_BLOCK, K_VECS_PER_WARP, 4, TYPE_K><<<grid, block, 0, stream>>>(
+                 q_d, k_d, row_idxs_d, w_d, w_const, m_d, dst_d, n_kv, nb1, nbq1, nbq2, nbk_row, nbw1, nbm1);
+             break;
++        case 5:
++            lightning_indexer_kernel_vec_smallb_128x4<WARPS_PER_BLOCK, K_VECS_PER_WARP, 5, TYPE_K><<<grid, block, 0, stream>>>(
++                q_d, k_d, row_idxs_d, w_d, w_const, m_d, dst_d, n_kv, nb1, nbq1, nbq2, nbk_row, nbw1, nbm1);
++            break;
++        case 6:
++            lightning_indexer_kernel_vec_smallb_128x4<WARPS_PER_BLOCK, K_VECS_PER_WARP, 6, TYPE_K><<<grid, block, 0, stream>>>(
++                q_d, k_d, row_idxs_d, w_d, w_const, m_d, dst_d, n_kv, nb1, nbq1, nbq2, nbk_row, nbw1, nbm1);
++            break;
++        case 7:
++            lightning_indexer_kernel_vec_smallb_128x4<WARPS_PER_BLOCK, K_VECS_PER_WARP, 7, TYPE_K><<<grid, block, 0, stream>>>(
++                q_d, k_d, row_idxs_d, w_d, w_const, m_d, dst_d, n_kv, nb1, nbq1, nbq2, nbk_row, nbw1, nbm1);
++            break;
+         default:
+             GGML_ABORT("fatal error");
+     }
+@@ -755,7 +767,7 @@
+     const int device = ggml_cuda_get_device();
+     const ggml_type k_type = k_table->type;
+ 
+-    if (n_embd == 128 && n_head == 4 && n_stream == 1 && n_batch <= 4 && ggml_cuda_info().devices[device].warp_size == 32) {
++    if (n_embd == 128 && n_head == 4 && n_stream == 1 && n_batch <= 7 && ggml_cuda_info().devices[device].warp_size == 32) {
+         constexpr int WARPS_PER_BLOCK = 4;
+         constexpr int K_VECS_PER_WARP = 2;
+         constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * K_VECS_PER_WARP;
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -794,11 +794,11 @@
+     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+ 
+ #if defined(GGML_USE_HIP)
+-    if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float> && !is_multi_token_id && ncols_dst <= 4) {
++    if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float> && !is_multi_token_id && ncols_dst <= 8) {
+         const int cc = ggml_cuda_info().devices[device].cc;
+         const bool any_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                 fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+-        const bool gate_only_fusion = fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
++        const bool gate_only_fusion = (ncols_dst <= 4) && fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                                       fusion.x_scale == nullptr && fusion.gate_scale == nullptr;
+         if (GGML_CUDA_CC_IS_RDNA3_0(cc) && warp_size == 32 && ids == nullptr &&
+             (!any_fusion || gate_only_fusion) &&
+@@ -848,7 +848,7 @@
+             }
+         }
+     }
+-    if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, float> && !is_multi_token_id && ncols_dst <= 4) {
++    if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, float> && !is_multi_token_id && ncols_dst <= 8) {
+         const int cc = ggml_cuda_info().devices[device].cc;
+         const bool any_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                 fusion.x_scale != nullptr || fusion.gate_scale != nullptr;

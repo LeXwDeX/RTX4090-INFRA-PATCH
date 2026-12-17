@@ -1,0 +1,188 @@
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -173,6 +173,10 @@
+     int id_target = -1;
+     int id_slot   = -1;
+ 
++    // Patch 14b: Unified KV admission anti-starvation tracking
++    int64_t t_kv_deferred_ms = 0;
++    int64_t kv_deferred_need = 0;
++
+     // used by parallel sampling (multiple completions from same prompt)
+     int id_parent  = -1;
+     // temporary store of child tasks for scheduling
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -66,6 +66,15 @@
+     // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
+     void pop_deferred_task(int id_slot);
+ 
++    // Patch 14b: Inspect oldest KV-deferred task for anti-starvation reservation
++    struct kv_deferred_info {
++        bool    has_deferred  = false;
++        int     id_task       = -1;
++        int64_t t_deferred_ms = 0;
++        int64_t kv_need       = 0;
++    };
++    kv_deferred_info get_oldest_kv_deferred(int exclude_id_task = -1);
++
+     // if sleeping, request exiting sleep state and wait until it is done
+     // returns immediately if not sleeping
+     // the server then stays awake until the caller calls release_inflight()
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -118,6 +118,29 @@
+     condition_tasks.notify_one();
+ }
+ 
++server_queue::kv_deferred_info server_queue::get_oldest_kv_deferred(int exclude_id_task) {
++    std::unique_lock<std::mutex> lock(mutex_tasks);
++    kv_deferred_info best;
++    auto consider = [&](const std::deque<server_task> & q) {
++        for (const auto & t : q) {
++            if (t.id == exclude_id_task || t.t_kv_deferred_ms <= 0) {
++                continue;
++            }
++            if (!best.has_deferred ||
++                t.t_kv_deferred_ms < best.t_deferred_ms ||
++                (t.t_kv_deferred_ms == best.t_deferred_ms && t.id < best.id_task)) {
++                best.has_deferred  = true;
++                best.id_task       = t.id;
++                best.t_deferred_ms = t.t_kv_deferred_ms;
++                best.kv_need       = t.kv_deferred_need;
++            }
++        }
++    };
++    consider(queue_tasks_deferred);
++    consider(queue_tasks);
++    return best;
++}
++
+ void server_queue::wait_until_no_sleep() {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     if (sleeping) {
+@@ -384,9 +407,18 @@
+     queue_tasks.erase(
+         std::remove_if(queue_tasks.begin(),           queue_tasks.end(),           rm_func),
+         queue_tasks.end());
++    const size_t deferred_before = queue_tasks_deferred.size();
+     queue_tasks_deferred.erase(
+         std::remove_if(queue_tasks_deferred.begin(),  queue_tasks_deferred.end(),  rm_func),
+         queue_tasks_deferred.end());
++    // Patch 14b: If a cancelled task was holding a KV anti-starvation reservation
++    // in queue_tasks_deferred, re-queue remaining deferred tasks (FIFO) immediately.
++    if (queue_tasks_deferred.size() < deferred_before && !queue_tasks_deferred.empty()) {
++        while (!queue_tasks_deferred.empty()) {
++            queue_tasks.emplace_front(std::move(queue_tasks_deferred.back()));
++            queue_tasks_deferred.pop_back();
++        }
++    }
+     // a task declined while yielding is not in queue_tasks yet, but it can still be cancelled
+     queue_tasks_unhandled.erase(
+         std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), rm_func),
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3063,18 +3063,25 @@
+                         }
+                     }
+ 
+-                    // Patch 14: Unified KV budget admission control.
++                    // Patch 14 + 14b: Unified KV budget admission control with anti-starvation reservation.
+                     // Under --kv-unified, launching a task whose prompt + generation headroom
+                     // plus currently active slots' projected KV exceeds llama_n_ctx(ctx_tgt)
+                     // causes llama_decode() to fail and abort ALL active slots with
+                     // "Context size has been exceeded.". Defer until an active slot releases.
++                    // Anti-starvation (14b): when an older KV-deferred task (head) is waiting:
++                    //   Tier 1 (immediate): only allow non-conflicting backfill that still leaves
++                    //           enough KV for head once the largest active slot finishes.
++                    //   Tier 2 (wait >= 30s): strict drain mode -- hold all newer tasks so active
++                    //           slots drain and head launches unconditionally next.
+                     if (params_base.kv_unified) {
+                         const int64_t n_ctx_total            = (int64_t) llama_n_ctx(ctx_tgt);
+                         const int64_t kv_gen_reserve_default = 12288;
+                         const int64_t kv_safety_margin       = 4096;
++                        const int64_t kv_starve_drain_ms     = 30000;
+ 
+-                        int     n_active_slots = 0;
+-                        int64_t active_kv_need = 0;
++                        int     n_active_slots     = 0;
++                        int64_t active_kv_need     = 0;
++                        int64_t max_active_slot_kv = 0;
+ 
+                         for (const auto & s : slots) {
+                             if (!s.is_processing()) {
+@@ -3090,7 +3097,11 @@
+                                 const int64_t rem = std::max<int64_t>(0, (int64_t) s.n_predict_max - (int64_t) s.stats.n_gen);
+                                 rem_reserve = std::min<int64_t>(rem, kv_gen_reserve_default);
+                             }
+-                            active_kv_need += base_tokens + rem_reserve;
++                            const int64_t slot_need = base_tokens + rem_reserve;
++                            active_kv_need += slot_need;
++                            if (slot_need > max_active_slot_kv) {
++                                max_active_slot_kv = slot_need;
++                            }
+                         }
+ 
+                         // Deadlock-free invariant: only defer when at least one other slot is active
+@@ -3115,16 +3126,59 @@
+                                 }
+                             }
+ 
++                            const int64_t now_ms = ggml_time_ms();
++
+                             if (active_kv_need + incoming_need + kv_safety_margin > n_ctx_total) {
+-                                SRV_INF("kv-unified admission defer: id_task = %d, active_slots = %d, active_kv_need = %lld, incoming_need = %lld, margin = %lld, n_ctx_total = %lld\n",
++                                if (task.t_kv_deferred_ms == 0) {
++                                    task.t_kv_deferred_ms = now_ms;
++                                }
++                                task.kv_deferred_need = incoming_need;
++                                const int64_t wait_ms = std::max<int64_t>(0, now_ms - task.t_kv_deferred_ms);
++                                SRV_INF("kv-unified admission defer: id_task = %d, active_slots = %d, active_kv_need = %lld, incoming_need = %lld, margin = %lld, n_ctx_total = %lld, wait_ms = %lld\n",
+                                         id_task, n_active_slots,
+                                         (long long) active_kv_need,
+                                         (long long) incoming_need,
+                                         (long long) kv_safety_margin,
+-                                        (long long) n_ctx_total);
++                                        (long long) n_ctx_total,
++                                        (long long) wait_ms);
+                                 queue_tasks.defer(std::move(task));
+                                 break;
+                             }
++
++                            // Patch 14b: Check whether an older KV-deferred head task holds a reservation.
++                            const auto head = queue_tasks.get_oldest_kv_deferred(id_task);
++                            if (head.has_deferred) {
++                                const bool head_is_older =
++                                    (task.t_kv_deferred_ms == 0) ||
++                                    (head.t_deferred_ms < task.t_kv_deferred_ms) ||
++                                    (head.t_deferred_ms == task.t_kv_deferred_ms && head.id_task < id_task);
++
++                                if (head_is_older) {
++                                    const int64_t head_wait_ms = std::max<int64_t>(0, now_ms - head.t_deferred_ms);
++                                    const int64_t active_kv_without_largest = active_kv_need - max_active_slot_kv;
++                                    const bool drain_mode = (head_wait_ms >= kv_starve_drain_ms);
++                                    const bool conflicts_with_head =
++                                        (active_kv_without_largest + incoming_need + head.kv_need + kv_safety_margin > n_ctx_total);
++
++                                    if (drain_mode || conflicts_with_head) {
++                                        if (task.t_kv_deferred_ms == 0) {
++                                            task.t_kv_deferred_ms = now_ms;
++                                        }
++                                        task.kv_deferred_need = incoming_need;
++                                        SRV_INF("kv-unified admission reserve-defer: id_task = %d (need = %lld) yielding to head id_task = %d (need = %lld, wait_ms = %lld, mode = %s), active_slots = %d, active_kv_need = %lld, max_active_kv = %lld, n_ctx_total = %lld\n",
++                                                id_task, (long long) incoming_need,
++                                                head.id_task, (long long) head.kv_need,
++                                                (long long) head_wait_ms,
++                                                drain_mode ? "drain" : "reserve",
++                                                n_active_slots,
++                                                (long long) active_kv_need,
++                                                (long long) max_active_slot_kv,
++                                                (long long) n_ctx_total);
++                                        queue_tasks.defer(std::move(task));
++                                        break;
++                                    }
++                                }
++                            }
+                         }
+                     }
+ 

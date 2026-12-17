@@ -1,0 +1,30 @@
+#!/bin/sh
+# Copy to /etc/grub.d/42_gpu_unlock_default (chmod 0755), set
+#   GRUB_DEFAULT='gpu-unlock-default'
+# in /etc/default/grub, replace the PCIe BDFs below with your `lspci -Dnn` GPU IDs,
+# then run `sudo update-grub`. Keep the stock Ubuntu GRUB menu entry as fallback.
+set -e
+
+root_uuid="$(findmnt -no UUID /boot 2>/dev/null || true)"
+[ -n "$root_uuid" ] || root_uuid="$(findmnt -no UUID /)"
+root_source="$(findmnt -no SOURCE /)"
+latest="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -1)"
+[ -n "$latest" ] || exit 0
+version="${latest##*/vmlinuz-}"
+[ -f "/boot/initrd.img-$version" ] || exit 0
+
+cat <<MENU
+menuentry 'GPU unlock (default)' --id 'gpu-unlock-default' --class ubuntu --class gnu-linux --class gnu --class os {
+	recordfail
+	load_video
+	gfxmode \$linux_gfx_mode
+	insmod gzio
+	insmod part_gpt
+	insmod ext2
+	search --no-floppy --fs-uuid --set=root $root_uuid
+	echo	'Loading Linux $version (gpu unlock default) ...'
+	linux	/vmlinuz-$version root=$root_source ro gpu_unlock.targets=0000:02:00.0,0000:84:00.0
+	echo	'Loading initial ramdisk ...'
+	initrd	/initrd.img-$version
+}
+MENU

@@ -1,0 +1,467 @@
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1208,6 +1208,9 @@
+     // Row r holds the token at batch index r, layers in ascending layer id order.
+     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
+ 
++    // Temporarily suppress writing layer_inp_dev for batches whose features will not be read (no sched re-reserve).
++    LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool value);
++
+     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
+     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
+     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -125,6 +125,7 @@
+     void set_embeddings_nextn(bool value, bool masked);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
++    void set_embeddings_layer_inp_skip(bool value);
+ 
+     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+     bool supports_embd_row() const;
+@@ -492,6 +493,8 @@
+     //   read    - recorded by the reader after it consumed the rows, waited on by this context
+     ggml_backend_event_ptr ev_layer_inp_written;
+     ggml_backend_event_ptr ev_layer_inp_read;
++    bool layer_inp_dev_skip = false;
++    bool ev_layer_inp_written_recorded = false;
+     bool ev_layer_inp_read_recorded = false;
+ 
+     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -965,6 +965,7 @@
+         }
+         dual_sched_enabled = !model.no_alloc() && (
+             cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
++            model.arch == LLM_ARCH_DFLASH ||
+             (total_gpu_compute > 0 && total_gpu_compute <= 128ULL * 1024 * 1024));
+         if (dual_sched_enabled) {
+             LLAMA_LOG_INFO("%s: dual-sched graph reuse enabled (ctx_type=%d, gpu compute = %.2f MiB, copies = %d)\n",
+@@ -1501,6 +1502,10 @@
+     }
+ }
+ 
++void llama_context::set_embeddings_layer_inp_skip(bool value) {
++    layer_inp_dev_skip = value;
++}
++
+ void llama_context::set_embeddings_layer_inp_dev(bool value) {
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+@@ -1596,6 +1601,7 @@
+     if (layer_inp_backend && !ev_layer_inp_written) {
+         ev_layer_inp_written.reset(ggml_backend_event_new(layer_inp_dev_dev));
+         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
++        ev_layer_inp_written_recorded = false;
+         ev_layer_inp_read_recorded = false;
+     }
+ }
+@@ -1913,13 +1919,15 @@
+         return nullptr;
+     }
+ 
+-    const int slot = n_outputs > 0 ? 1 : 0;
++    const int slot = (model.arch == LLM_ARCH_DFLASH)
++        ? ((ubatch.embd_row != nullptr || ubatch.embd != nullptr) ? 0 : 1)
++        : (n_outputs > 0 ? 1 : 0);
+     auto * res = gf_res_prev[slot].get();
+     auto * gf  = res->get_gf();
+ 
+     // Only route small decode batches (n_tokens <= 8) to sched_no_out so prefill (e.g. n_tokens=128)
+     // reuses primary sched's already-reserved buffer instead of duplicating a large prefill buffer in VRAM.
+-    const bool use_no_out_sched = dual_sched_enabled && slot == 0 && ubatch.n_tokens <= 8;
++    const bool use_no_out_sched = dual_sched_enabled && slot == 0 && ubatch.n_tokens <= 16;
+     ggml_backend_sched_t cur_sched = sched.get();
+     if (use_no_out_sched) {
+         if (!sched_no_out) {
+@@ -2465,15 +2473,31 @@
+     ggml_backend_t  inject_backend = nullptr;
+     if (inject_src) {
+         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
+-        if (inject_backend) {
+-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
+-            // which trips the Metal command buffer timeout on long prompts
++        if (inject_backend && inject_src->ev_layer_inp_written_recorded) {
++            static const bool dflash_async_handoff = [] {
++                const char * e = getenv("LLAMA_DFLASH_ASYNC_HANDOFF");
++                return !(e && atoi(e) == 0);
++            }();
++            const char * bname = ggml_backend_name(inject_backend);
++            const bool is_metal = bname && strncmp(bname, "Metal", 5) == 0;
++            if (dflash_async_handoff && !is_metal) {
++                if (inject_src->ev_layer_inp_read_recorded) {
++                    ggml_backend_event_synchronize(inject_src->ev_layer_inp_read.get());
++                }
++                pending_wait_backend = inject_backend;
++                pending_wait_event   = inject_src->ev_layer_inp_written.get();
++            } else {
++                // wait on the host: a device-side wait would stall our queue for the whole target batch,
++                // which trips the Metal command buffer timeout on long prompts
++                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
++            }
++        } else if (inject_backend) {
+             ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+         } else {
+             inject_src->synchronize();
+         }
+     }
+-    if (layer_inp_dev && ev_layer_inp_read && ev_layer_inp_read_recorded) {
++    if (layer_inp_dev && !layer_inp_dev_skip && ev_layer_inp_read && ev_layer_inp_read_recorded) {
+         // do not overwrite rows the reader has not consumed yet
+         ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
+     }
+@@ -2706,8 +2730,9 @@
+         n_tokens_prev  += ubatch.n_tokens;
+     } while (mctx->next());
+ 
+-    if (layer_inp_dev && ev_layer_inp_written) {
++    if (layer_inp_dev && !layer_inp_dev_skip && ev_layer_inp_written) {
+         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
++        ev_layer_inp_written_recorded = true;
+     }
+     if (write_h_nextn) {
+         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+@@ -3261,7 +3286,7 @@
+         /*.mctx        =*/ mctx,
+         /*.cross       =*/ &cross,
+         /*.moe_cache   =*/ moe_cache.get(),
+-        /*.layer_inp_dev =*/ layer_inp_dev,
++        /*.layer_inp_dev =*/ layer_inp_dev_skip ? nullptr : layer_inp_dev,
+         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+@@ -4944,6 +4969,10 @@
+     ctx->set_embeddings_layer_inp_dev(value);
+ }
+ 
++void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool value) {
++    ctx->set_embeddings_layer_inp_skip(value);
++}
++
+ bool llama_supports_embd_row(const llama_context * ctx) {
+     return ctx->supports_embd_row();
+ }
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -506,8 +506,14 @@
+     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+     ggml_build_forward_expand(gf, res_hc);
+ 
++    static const bool dflash_attn_mix = [] {
++        const char * e = getenv("QWEN4_DFLASH_ATTN_MIX");
++        return !(e && atoi(e) == 0);
++    }();
++
++    const bool capture_layer_inp = !cparams.embeddings_layer_inp_dev || layer_inp_dev != nullptr;
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        if (capture_layer_inp && !dflash_attn_mix && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+@@ -525,6 +531,10 @@
+                 model.layers[il].hc_attn_down_inject,
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
++        if (capture_layer_inp && dflash_attn_mix && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++            res->t_layer_inp[il] = cur;
++            cb(cur, "layer_inp", il);
++        }
+ 
+         ggml_build_forward_expand(gf, cur);
+ 
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -117,7 +117,12 @@
+ 
+ // DFlash2 selector: top-k candidates per block position plus the pairwise
+ // transition scores, packed into the nextn output slot for the CPU-side walk.
+-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
++static void build_dflash2_selector(
++        llm_graph_context & g,
++        const llama_model & model,
++        ggml_tensor * tokens,
++        ggml_tensor * selector_embd,
++        int64_t       pos_offset) {
+     ggml_context * ctx0 = g.ctx0;
+     auto         & res  = g.res;
+ 
+@@ -129,36 +134,41 @@
+     const int64_t rank     = hparams.dflash_selector_rank;
+     const int64_t n_blocks = g.ubatch.n_seqs_unq;
+     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
+-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
+     if (!tokens) {
+         return;
+     }
+ 
+     const int64_t tokens_per_block = n_tokens / n_blocks;
+-    const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+-    const int64_t row_used   = top_k + top_k * top_k;
++    const int64_t block_size       = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
++    const int64_t n_scored_tokens  = res->t_logits->ne[1];
++    GGML_ASSERT(n_scored_tokens % n_blocks == 0);
++    const int64_t scored_per_block = n_scored_tokens / n_blocks;
++    GGML_ASSERT(pos_offset == 0 || pos_offset == 1);
++    GGML_ASSERT(scored_per_block >= block_size - pos_offset);
++    const int64_t row_used = top_k + top_k * top_k;
+ 
+     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
+-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
++    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_scored_tokens);
+     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
+-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
++            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_scored_tokens);
++    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, selector_embd);
+ 
+-    // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+-    // position varies fastest, sequences are the outer dimension.
+-    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
+-    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block, n_blocks);
+-    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block, n_blocks);
++    // Everything below indexes [.., scored_per_block, n_blocks]: when pos_offset==1,
++    // index 0 corresponds to original block position 1 (anchor row 0 was skipped).
++    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, scored_per_block, n_blocks);
++    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, scored_per_block, n_blocks);
++    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  scored_per_block, n_blocks);
+ 
+     // a position's score reads only the candidate sets at pos-1 and pos, so a run
+     // of positions has no internal dependency and scores in one batched matmul
+     auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * pred_ids) {
++        const int64_t idx = beg_pos - pos_offset;
+         ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_pos, n_blocks,
+-                    cand_blk->nb[1], cand_blk->nb[2], beg_pos * cand_blk->nb[1]));
++                    cand_blk->nb[1], cand_blk->nb[2], idx * cand_blk->nb[1]));
+         ggml_tensor * unary_run = ggml_cont(ctx0, ggml_view_3d(ctx0, unary_blk, top_k, n_pos, n_blocks,
+-                    unary_blk->nb[1], unary_blk->nb[2], beg_pos * unary_blk->nb[1]));
++                    unary_blk->nb[1], unary_blk->nb[2], idx * unary_blk->nb[1]));
+         ggml_tensor * gate_run = ggml_cont(ctx0, ggml_view_3d(ctx0, gate_blk, rank, n_pos, n_blocks,
+-                    gate_blk->nb[1], gate_blk->nb[2], beg_pos * gate_blk->nb[1]));
++                    gate_blk->nb[1], gate_blk->nb[2], idx * gate_blk->nb[1]));
+ 
+         const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
+ 
+@@ -199,9 +209,10 @@
+         packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
+     }
+     if (block_size > 2) {
++        const int64_t prev_beg = 1 - pos_offset;
+         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
+                 ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
+-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
++                        cand_blk->nb[1], cand_blk->nb[2], prev_beg * cand_blk->nb[1])),
+                 top_k * (block_size - 2) * n_blocks);
+         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+     }
+@@ -222,7 +233,31 @@
+     ggml_tensor * inp_tokens = build_inp_tokens();
+     ggml_tensor * cur        = build_layers(inp_tokens);
+ 
+-    build_logits(cur);
++    static const bool skip_anchor = [] {
++        const char * e = getenv("QWEN4_DFLASH2_SKIP_ANCHOR");
++        return !(e && atoi(e) == 0);
++    }();
++
++    const int64_t n_blocks         = ubatch.n_seqs_unq;
++    const int64_t tokens_per_block = (n_blocks > 0 && n_tokens % n_blocks == 0) ? (n_tokens / n_blocks) : 0;
++    const int64_t block_size       = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
++
++    ggml_tensor * cur_sel = cur;
++    int64_t pos_offset    = 0;
++    if (skip_anchor && block_size > 1) {
++        // Position 0 of each block is the known anchor token (never scored by selector), and any
++        // positions >= block_size are unused (e.g. worst-case sched_reserve). Slice to [1..block_size-1]
++        // before the large vocab lm_head + top_k + selector projection.
++        const int64_t n_pred = block_size - 1;
++        ggml_tensor * cur_blk = ggml_reshape_3d(ctx0, cur, n_embd, tokens_per_block, n_blocks);
++        cur_sel = ggml_reshape_2d(ctx0,
++                ggml_cont(ctx0, ggml_view_3d(ctx0, cur_blk, n_embd, n_pred, n_blocks,
++                        cur_blk->nb[1], cur_blk->nb[2], cur_blk->nb[1])),
++                n_embd, n_pred * n_blocks);
++        pos_offset = 1;
++    }
++
++    build_logits(cur_sel);
+ 
+-    build_dflash2_selector(*this, model, inp_tokens);
++    build_dflash2_selector(*this, model, inp_tokens, cur_sel, pos_offset);
+ }
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -89,6 +89,10 @@
+ // process the batch and update the internal state of the speculative context
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+ 
++// hint total text prompt length while prefilling so pure-SWA draft models (e.g. DFlash2) can skip evicted prefix chunks
++void common_speculative_set_prefill_total(common_speculative * spec, llama_seq_id seq_id, int64_t total_prompt_tokens);
++bool common_speculative_can_skip_layer_inp(const common_speculative * spec, const common_batch & batch);
++
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
+ 
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -207,6 +207,9 @@
+     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
+ 
+     virtual bool process(const common_batch & batch) = 0;
++    virtual void set_prefill_total(llama_seq_id seq_id, int64_t total_prompt_tokens) { (void) seq_id; (void) total_prompt_tokens; }
++    virtual bool uses_layer_inp_dev() const { return false; }
++    virtual bool can_skip_layer_inp(const common_batch & batch) const { (void) batch; return true; }
+ 
+     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+ 
+@@ -1009,6 +1012,9 @@
+ 
+     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
+     bool use_dev_features = false;
++    std::vector<llama_pos> swa_skip_until;
++    uint32_t dft_n_swa = 0;
++    bool can_swa_skip = false;
+ 
+     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
+@@ -1138,6 +1144,16 @@
+ 
+         llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
+         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
++        swa_skip_until.assign(n_seq, 0);
++        {
++            const char * env_skip = getenv("QWEN4_DFLASH_SWA_SKIP");
++            const bool allow_skip = !(env_skip && atoi(env_skip) == 0);
++            dft_n_swa = llama_model_n_swa(model_dft);
++            can_swa_skip = allow_skip && dft_n_swa > 0 && !llama_model_is_hybrid(model_dft) && !llama_model_is_recurrent(model_dft);
++            if (can_swa_skip) {
++                LOG_INF("%s: DFlash SWA prefill tail-skip enabled (n_swa=%u)\n", __func__, dft_n_swa);
++            }
++        }
+     }
+ 
+     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
+@@ -1145,6 +1161,34 @@
+     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+ 
+ public:
++    void set_prefill_total(llama_seq_id seq_id, int64_t total_prompt_tokens) override {
++        if (!can_swa_skip || seq_id < 0 || (size_t) seq_id >= swa_skip_until.size()) {
++            return;
++        }
++        const int64_t keep_tail = (int64_t) dft_n_swa + 256;
++        swa_skip_until[seq_id] = (total_prompt_tokens > keep_tail) ? (llama_pos) (total_prompt_tokens - keep_tail) : 0;
++    }
++
++    bool uses_layer_inp_dev() const override {
++        return use_dev_features;
++    }
++
++    bool can_skip_layer_inp(const common_batch & batch_in) const override {
++        if (!can_swa_skip || !use_dev_features || batch_in.size() <= 0 || !batch_in.has_token() || batch_in.has_embd()) {
++            return false;
++        }
++        for (int32_t k = 0; k < batch_in.size(); ++k) {
++            const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
++            if (seq_id < 0 || (size_t) seq_id >= swa_skip_until.size()) {
++                return false;
++            }
++            if (swa_skip_until[seq_id] <= 0 || batch_in.tokens[k].pos[0] >= swa_skip_until[seq_id]) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     ~common_speculative_impl_draft_dflash() override {
+         auto * ctx_dft = this->params.ctx_dft;
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
+@@ -1217,6 +1261,16 @@
+             if (i_batch_beg[seq_id] < 0) {
+                 continue;
+             }
++            if (can_swa_skip && swa_skip_until[seq_id] > 0) {
++                const llama_pos min_p = swa_skip_until[seq_id];
++                while (i_batch_beg[seq_id] <= i_batch_end[seq_id] &&
++                       batch_in.tokens[i_batch_beg[seq_id]].pos[0] < min_p) {
++                    i_batch_beg[seq_id]++;
++                }
++                if (i_batch_beg[seq_id] > i_batch_end[seq_id]) {
++                    continue;
++                }
++            }
+             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+ 
+             // an M-RoPE image pins all its rows to one position, so a windowed draft
+@@ -3572,6 +3626,31 @@
+     }
+ }
+ 
++void common_speculative_set_prefill_total(common_speculative * spec, llama_seq_id seq_id, int64_t total_prompt_tokens) {
++    if (spec == nullptr) {
++        return;
++    }
++    for (auto & impl : spec->impls) {
++        impl->set_prefill_total(seq_id, total_prompt_tokens);
++    }
++}
++
++bool common_speculative_can_skip_layer_inp(const common_speculative * spec, const common_batch & batch) {
++    if (spec == nullptr) {
++        return false;
++    }
++    bool any_uses = false;
++    for (const auto & impl : spec->impls) {
++        if (impl->uses_layer_inp_dev()) {
++            any_uses = true;
++            if (!impl->can_skip_layer_inp(batch)) {
++                return false;
++            }
++        }
++    }
++    return any_uses;
++}
++
+ bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+     bool result = true;
+ 
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4665,8 +4665,26 @@
+             has_output |= batch.tokens[i].output;
+         }
+ 
++        bool skip_layer_inp = false;
++        if (spec) {
++            for (const auto & slot : slots) {
++                int64_t total_tok = 0;
++                if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task &&
++                    slot.task->tokens.find_next_media_chunk(0).first == nullptr) {
++                    total_tok = (int64_t) slot.task->tokens.pos_next();
++                }
++                common_speculative_set_prefill_total(spec.get(), slot.id, total_tok);
++            }
++            if (!has_output) {
++                skip_layer_inp = common_speculative_can_skip_layer_inp(spec.get(), batch.view);
++            }
++        }
++
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
++        if (skip_layer_inp) {
++            llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
++        }
+         int ret = 0;
+         queue_tasks.yield_to_queue([&]() {
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+@@ -4674,6 +4692,9 @@
+                 llama_synchronize(ctx_tgt);
+             }
+         });
++        if (skip_layer_inp) {
++            llama_set_embeddings_layer_inp_skip(ctx_tgt, false);
++        }
+ 
+         if (ret != 0) {
+             {

@@ -1,0 +1,13 @@
+# Per-GPU Dual RTX 4090 NVML tuning (copy to /etc/rtx4090-oc.conf)
+# WARNING: Keep Core/Mem offsets at 0 (stock clocks) for 24/7 operation.
+# With in-band ECC disabled (required to fit 200K unified KV in 2x24 GiB VRAM),
+# aggressive GDDR6X overclocking (e.g. Mem +2800 MHz) caused silent runtime VRAM
+# weight corruption and garbled outputs while on-disk GGUF SHA-256 remained clean.
+# Power limits are capped at 450W per card to provide transient headroom on a 1200W PSU
+# (some RTX 4090 VBIOSes default to 490W+).
+GPU0_POWER_LIMIT_W=450
+GPU0_CORE_OFFSET_MHZ=0
+GPU0_MEM_OFFSET_MHZ=0
+GPU1_POWER_LIMIT_W=450
+GPU1_CORE_OFFSET_MHZ=0
+GPU1_MEM_OFFSET_MHZ=0

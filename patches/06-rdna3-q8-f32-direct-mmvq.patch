@@ -1,0 +1,318 @@
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1552,6 +1552,206 @@
+     }
+ }
+ 
++
++#if defined(GGML_USE_HIP)
++// RDNA3 (gfx1100, Wave32) direct Q8_0 x F32 128-bit unaligned-load kernels.
++// Eliminates separate quantize_row_q8_1 launch + inter-kernel drain barrier,
++// removes 16-bit get_int_b2 scalar load bottlenecks via hardware 128-bit unaligned loads,
++// and computes exact Q8_0 x F32 dot products with zero activation quantization error.
++struct __attribute__((packed, aligned(2))) rdna3_u32x4_u {
++    uint32_t x, y, z, w;
++};
++
++static __device__ __forceinline__ float rdna3_dot_i8x4_f4(uint32_t q4, float4 x) {
++    const float q0 = (float)(int8_t)(q4 & 0xFFu);
++    const float q1 = (float)(int8_t)((q4 >> 8) & 0xFFu);
++    const float q2 = (float)(int8_t)((q4 >> 16) & 0xFFu);
++    const float q3 = (float)(int8_t)((q4 >> 24) & 0xFFu);
++    return fmaf(q3, x.w, fmaf(q2, x.z, fmaf(q0, x.x, q1 * x.y)));
++}
++
++template <int B, int NWARPS = 4>
++__launch_bounds__(NWARPS * 32, 2)
++static __global__ void mul_mat_vec_q8_0_f32_rdna3(
++        const block_q8_0 * __restrict__ vx, const float * __restrict__ x, float * __restrict__ dst,
++        const uint32_t ncols_x, const uint32_t nrows_x,
++        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
++        const uint3 channel_ratio, const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
++        const uint3 sample_ratio, const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
++    const uint32_t row = blockIdx.x;
++    if (row >= nrows_x) {
++        return;
++    }
++    const uint32_t channel_dst = blockIdx.y;
++    const uint32_t sample_dst  = blockIdx.z;
++    const uint32_t channel_x   = fastdiv(channel_dst, channel_ratio);
++    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
++
++    const int tid = threadIdx.y * 32 + threadIdx.x;
++    const int nb  = (int)(ncols_x / QK8_0);
++    const block_q8_0 * wrow = vx + (size_t)sample_x * stride_sample_x + (size_t)channel_x * stride_channel_x + (size_t)row * stride_row_x;
++    const float * xbase_ch  = x  + (size_t)sample_dst * stride_sample_y + (size_t)channel_dst * stride_channel_y;
++
++    const int half_blk = tid & 1;
++    constexpr int stride_blk = NWARPS * 16;
++
++    float acc[B];
++#pragma unroll
++    for (int j = 0; j < B; ++j) {
++        acc[j] = 0.0f;
++    }
++
++    for (int kbx = tid >> 1; kbx < nb; kbx += stride_blk) {
++        const block_q8_0 * b0 = wrow + kbx;
++        const float d = __half2float(b0->d);
++        const rdna3_u32x4_u q = *(const rdna3_u32x4_u *)(b0->qs + half_blk * 16);
++        const int xoff = kbx * QK8_0 + half_blk * 16;
++#pragma unroll
++        for (int j = 0; j < B; ++j) {
++            const float4 * xp = (const float4 *)(xbase_ch + (size_t)j * stride_col_y + xoff);
++            const float s = rdna3_dot_i8x4_f4(q.x, xp[0]) + rdna3_dot_i8x4_f4(q.y, xp[1])
++                          + rdna3_dot_i8x4_f4(q.z, xp[2]) + rdna3_dot_i8x4_f4(q.w, xp[3]);
++            acc[j] = fmaf(d, s, acc[j]);
++        }
++    }
++
++#pragma unroll
++    for (int j = 0; j < B; ++j) {
++        acc[j] = warp_reduce_sum<32>(acc[j]);
++    }
++
++    __shared__ float smem[NWARPS][B];
++    if (threadIdx.x == 0) {
++#pragma unroll
++        for (int j = 0; j < B; ++j) {
++            smem[threadIdx.y][j] = acc[j];
++        }
++    }
++    __syncthreads();
++
++    if (threadIdx.y == 0 && threadIdx.x < B) {
++        float s = 0.0f;
++#pragma unroll
++        for (int w = 0; w < NWARPS; ++w) {
++            s += smem[w][threadIdx.x];
++        }
++        float * dst_ch = dst + (size_t)sample_dst * stride_sample_dst + (size_t)channel_dst * stride_channel_dst;
++        dst_ch[(size_t)threadIdx.x * stride_col_dst + row] = s;
++    }
++}
++
++template <int c_rows_per_block, bool has_fusion>
++__launch_bounds__(8 * 32, 1)
++static __global__ void mul_mat_vec_q8_0_f32_moe_rdna3(
++        const void * vx_ptr, const float * __restrict__ x_ptr, const int32_t * __restrict__ ids_ptr,
++        const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
++        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
++        const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
++        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
++        const uint32_t ncols_dst, const uint32_t ids_stride) {
++    const uint32_t token_idx = threadIdx.y;
++    if (token_idx >= ncols_dst) {
++        return;
++    }
++    const uint32_t row0 = c_rows_per_block * blockIdx.x;
++    if (row0 >= nrows_x) {
++        return;
++    }
++
++    const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
++    const block_q8_0 * vx    = (const block_q8_0 *)(shared_expert ? fusion.shared_up : vx_ptr);
++    const block_q8_0 * vgate = nullptr;
++    float * dst              = shared_expert ? fusion.shared_dst : dst_ptr;
++    if (shared_expert) {
++        stride_col_dst = fusion.shared_stride_col_dst;
++    }
++    ggml_glu_op active_glu = GGML_GLU_OP_SWIGLU;
++    float glu_limit = 0.0f;
++    if constexpr (has_fusion) {
++        vgate      = (const block_q8_0 *)(shared_expert ? fusion.shared_gate : fusion.gate);
++        active_glu = fusion.glu_op;
++        glu_limit  = fusion.glu_limit;
++    }
++
++    const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
++    const uint32_t channel_x   = shared_expert ? 0 : (uint32_t)ids_ptr[channel_dst + token_idx * ids_stride];
++    const uint32_t channel_y   = shared_expert ? 0 : fastmodulo(channel_dst, nchannels_y);
++
++    const int nb = (int)(ncols_x / QK8_0);
++    const float * xp_base = x_ptr + (size_t)channel_y * stride_channel_y + (size_t)token_idx * stride_col_y;
++    const size_t x_off_base = (size_t)channel_x * stride_channel_x + (size_t)row0 * stride_row_x;
++
++    const int lane = threadIdx.x;
++    const int half_blk = lane & 1;
++
++    float acc[c_rows_per_block];
++    float acc_gate[c_rows_per_block];
++#pragma unroll
++    for (int r = 0; r < c_rows_per_block; ++r) {
++        acc[r] = 0.0f;
++        acc_gate[r] = 0.0f;
++    }
++
++    for (int kbx = lane >> 1; kbx < nb; kbx += 16) {
++        const float4 * xp = (const float4 *)(xp_base + kbx * QK8_0 + half_blk * 16);
++        const float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
++#pragma unroll
++        for (int r = 0; r < c_rows_per_block; ++r) {
++            if (c_rows_per_block == 1 || row0 + r < nrows_x) {
++                const size_t idx = x_off_base + (size_t)r * stride_row_x + kbx;
++                const block_q8_0 * b0 = vx + idx;
++                const float d0 = __half2float(b0->d);
++                const rdna3_u32x4_u q0 = *(const rdna3_u32x4_u *)(b0->qs + half_blk * 16);
++                const float s0 = rdna3_dot_i8x4_f4(q0.x, x0) + rdna3_dot_i8x4_f4(q0.y, x1)
++                               + rdna3_dot_i8x4_f4(q0.z, x2) + rdna3_dot_i8x4_f4(q0.w, x3);
++                acc[r] = fmaf(d0, s0, acc[r]);
++                if constexpr (has_fusion) {
++                    const block_q8_0 * bg = vgate + idx;
++                    const float dg = __half2float(bg->d);
++                    const rdna3_u32x4_u qg = *(const rdna3_u32x4_u *)(bg->qs + half_blk * 16);
++                    const float sg = rdna3_dot_i8x4_f4(qg.x, x0) + rdna3_dot_i8x4_f4(qg.y, x1)
++                                   + rdna3_dot_i8x4_f4(qg.z, x2) + rdna3_dot_i8x4_f4(qg.w, x3);
++                    acc_gate[r] = fmaf(dg, sg, acc_gate[r]);
++                }
++            }
++        }
++    }
++
++#pragma unroll
++    for (int r = 0; r < c_rows_per_block; ++r) {
++        if (c_rows_per_block == 1 || row0 + r < nrows_x) {
++            float result = warp_reduce_sum<32>(acc[r]);
++            if constexpr (has_fusion) {
++                const float gate_value = warp_reduce_sum<32>(acc_gate[r]);
++                switch (active_glu) {
++                    case GGML_GLU_OP_SWIGLU:
++                        result *= ggml_cuda_op_silu_single(gate_value);
++                        break;
++                    case GGML_GLU_OP_GEGLU:
++                        result *= ggml_cuda_op_gelu_single(gate_value);
++                        break;
++                    case GGML_GLU_OP_SWIGLU_OAI:
++                        result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
++                        break;
++                    case GGML_GLU_OP_SWIGLU_CLAMP:
++                        result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
++                        break;
++                    default:
++                        result = result * gate_value;
++                        break;
++                }
++            }
++            if (lane == 0) {
++                const size_t dst_idx = shared_expert
++                    ? ((size_t)token_idx * stride_col_dst + row0 + r)
++                    : ((size_t)token_idx * stride_col_dst + (size_t)channel_dst * stride_channel_dst + row0 + r);
++                dst[dst_idx] = result;
++            }
++        }
++    }
++}
++#endif // defined(GGML_USE_HIP)
++
+ void ggml_cuda_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
+@@ -1647,6 +1847,107 @@
+         }
+     }
+ 
++
++#if defined(GGML_USE_HIP)
++    {
++        const int dev = ggml_cuda_get_device();
++        const int cc = ggml_cuda_info().devices[dev].cc;
++        const int warp_size = ggml_cuda_info().devices[dev].warp_size;
++        const bool q8_f32_aligned =
++            GGML_CUDA_CC_IS_RDNA3_0(cc) && warp_size == 32 &&
++            src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++            ne00 % QK8_0 == 0 && ne00 == ne10 &&
++            (src0->nb[1] % sizeof(block_q8_0)) == 0 &&
++            (src0->nb[2] % sizeof(block_q8_0)) == 0 &&
++            (src0->nb[3] % sizeof(block_q8_0)) == 0 &&
++            ((reinterpret_cast<uintptr_t>(src1->data) & 15) == 0) &&
++            (src1->nb[1] & 15) == 0 && (src1->nb[2] & 15) == 0 && (src1->nb[3] & 15) == 0;
++
++        if (q8_f32_aligned && !ids && fusion == nullptr && ne1 >= 1 && ne1 <= 4) {
++            const uint32_t s01_b = src0->nb[1] / sizeof(block_q8_0);
++            const uint32_t s02_b = src0->nb[2] / sizeof(block_q8_0);
++            const uint32_t s03_b = src0->nb[3] / sizeof(block_q8_0);
++            const uint32_t s11_f = src1->nb[1] / sizeof(float);
++            const uint32_t s12_f = src1->nb[2] / sizeof(float);
++            const uint32_t s13_f = src1->nb[3] / sizeof(float);
++            const uint32_t sd1_f = dst->nb[1]  / sizeof(float);
++            const uint32_t sd2_f = dst->nb[2]  / sizeof(float);
++            const uint32_t sd3_f = dst->nb[3]  / sizeof(float);
++            const uint3 channel_ratio_fd = init_fastdiv_values(ne2 / ne02);
++            const uint3 sample_ratio_fd  = init_fastdiv_values(ne3 / ne03);
++            const dim3 grid(ne01, ne2, ne3);
++            const dim3 block(32, 4);
++            const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
++            const block_q8_0 * vx = (const block_q8_0 *) src0->data;
++            const float * xf      = (const float *) src1->data;
++            switch (ne1) {
++                case 1:
++                    ggml_cuda_kernel_launch((mul_mat_vec_q8_0_f32_rdna3<1, 4>), lp,
++                        vx, xf, dst_d, ne00, ne01, s01_b, s11_f, sd1_f,
++                        channel_ratio_fd, s02_b, s12_f, sd2_f, sample_ratio_fd, s03_b, s13_f, sd3_f);
++                    return;
++                case 2:
++                    ggml_cuda_kernel_launch((mul_mat_vec_q8_0_f32_rdna3<2, 4>), lp,
++                        vx, xf, dst_d, ne00, ne01, s01_b, s11_f, sd1_f,
++                        channel_ratio_fd, s02_b, s12_f, sd2_f, sample_ratio_fd, s03_b, s13_f, sd3_f);
++                    return;
++                case 3:
++                    ggml_cuda_kernel_launch((mul_mat_vec_q8_0_f32_rdna3<3, 4>), lp,
++                        vx, xf, dst_d, ne00, ne01, s01_b, s11_f, sd1_f,
++                        channel_ratio_fd, s02_b, s12_f, sd2_f, sample_ratio_fd, s03_b, s13_f, sd3_f);
++                    return;
++                case 4:
++                    ggml_cuda_kernel_launch((mul_mat_vec_q8_0_f32_rdna3<4, 4>), lp,
++                        vx, xf, dst_d, ne00, ne01, s01_b, s11_f, sd1_f,
++                        channel_ratio_fd, s02_b, s12_f, sd2_f, sample_ratio_fd, s03_b, s13_f, sd3_f);
++                    return;
++                default:
++                    break;
++            }
++        }
++
++        const bool moe_fusion_ok =
++            (fusion == nullptr) ||
++            (fusion->gate != nullptr &&
++             fusion->x_bias == nullptr && fusion->gate_bias == nullptr &&
++             fusion->x_scale == nullptr && fusion->gate_scale == nullptr);
++
++        if (q8_f32_aligned && ids && moe_fusion_ok && ne03 == 1 && ne13 == 1 && ne2 >= 1 && ne2 <= 8) {
++            const uint32_t s01_b = src0->nb[1] / sizeof(block_q8_0);
++            const uint32_t s02_b = src0->nb[2] / sizeof(block_q8_0);
++            const uint32_t s11_f = src1->nb[1] / sizeof(float);
++            const uint32_t s12_f = src1->nb[2] / sizeof(float);
++            const uint32_t sd1_f = dst->nb[1]  / sizeof(float);
++            const uint32_t sd2_f = dst->nb[2]  / sizeof(float);
++            const uint32_t ids_stride_u = ids->nb[1] / ggml_type_size(ids->type);
++            const uint3 nchannels_y_fd  = init_fastdiv_values(ne11);
++            const bool has_fusion = (fusion != nullptr);
++            const uint32_t grid_y = (uint32_t)ne1 + (fusion_local.shared_up != nullptr ? 1u : 0u);
++            const dim3 block(32, (uint32_t)ne2);
++            const float * xf = (const float *) src1->data;
++            if (has_fusion) {
++                // R=1 gives highest wave occupancy for dual up+gate(+shared) fused Q8_0 MoE on gfx1100
++                const dim3 grid((uint32_t)ne01, grid_y);
++                const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
++                ggml_cuda_kernel_launch((mul_mat_vec_q8_0_f32_moe_rdna3<1, true>), lp,
++                    src0->data, xf, ids_d, fusion_local, dst_d,
++                    (uint32_t)ne00, nchannels_y_fd, (uint32_t)ne01,
++                    s01_b, s12_f, sd2_f, s02_b, s11_f, sd1_f, (uint32_t)ne2, ids_stride_u);
++                return;
++            } else {
++                // R=2 amortizes x loads for unfused ffn_down_exps
++                const dim3 grid(((uint32_t)ne01 + 1u) / 2u, grid_y);
++                const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
++                ggml_cuda_kernel_launch((mul_mat_vec_q8_0_f32_moe_rdna3<2, false>), lp,
++                    src0->data, xf, ids_d, fusion_local, dst_d,
++                    (uint32_t)ne00, nchannels_y_fd, (uint32_t)ne01,
++                    s01_b, s12_f, sd2_f, s02_b, s11_f, sd1_f, (uint32_t)ne2, ids_stride_u);
++                return;
++            }
++        }
++    }
++#endif // defined(GGML_USE_HIP)
++
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+     {

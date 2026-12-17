@@ -1,0 +1,191 @@
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1584,6 +1584,9 @@
+                const llama_token * trigger_tokens,
+                             size_t num_trigger_tokens);
+ 
++    /// Returns true if `smpl` is a lazy grammar sampler that has not yet been triggered (so apply() is a no-op).
++    LLAMA_API bool llama_sampler_grammar_is_awaiting_trigger(const struct llama_sampler * smpl);
++
+ 
+     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
+     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -2824,6 +2824,14 @@
+     return llama_sampler_init_grammar_impl(vocab, grammar_str, grammar_root, /* lazy= */ true, trigger_tokens, num_trigger_tokens, trigger_patterns, num_trigger_patterns);
+ }
+ 
++bool llama_sampler_grammar_is_awaiting_trigger(const struct llama_sampler * smpl) {
++    if (!smpl || smpl->iface != &llama_sampler_grammar_i) {
++        return false;
++    }
++    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
++    return ctx->grammar != nullptr && ctx->grammar->awaiting_trigger;
++}
++
+ // penalties
+ 
+ struct llama_sampler_penalties : public llama_sampler_backend {
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -96,6 +96,15 @@
+ // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+ 
++// returns true if backend sampling is currently enabled on `gsmpl`
++bool common_sampler_backend_enabled(const struct common_sampler * gsmpl);
++
++// returns true if neither reasoning_budget nor grammar will constrain the next sampled token
++bool common_sampler_backend_safe(const struct common_sampler * gsmpl);
++
++// permanently switches `gsmpl` from backend sampling to an equivalent CPU chain (call llama_set_sampler(ctx, seq, nullptr) first)
++void common_sampler_disable_backend(struct common_sampler * gsmpl);
++
+ // helpers
+ 
+ // access the internal list of current candidate tokens
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -427,14 +427,8 @@
+         llama_sampler_chain_add(chain, smpl);
+     }
+ 
+-    if (grmr && params.backend_sampling) {
+-        LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
+-
+-        params.backend_sampling = false;
+-    }
+-
+-    if (rbudget && params.backend_sampling) {
+-        LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
++    if (grmr && !params.grammar_lazy && params.backend_sampling) {
++        LOG_WRN("%s: backend sampling is not compatible with non-lazy grammar, disabling\n", __func__);
+ 
+         params.backend_sampling = false;
+     }
+@@ -451,6 +445,11 @@
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+     };
+ 
++    if (result->params.backend_sampling && !common_sampler_backend_safe(result)) {
++        result->params.backend_sampling = false;
++        params.backend_sampling = false;
++    }
++
+     return result;
+ }
+ 
+@@ -466,6 +465,42 @@
+     delete gsmpl;
+ }
+ 
++bool common_sampler_backend_enabled(const struct common_sampler * gsmpl) {
++    return gsmpl != nullptr && gsmpl->params.backend_sampling;
++}
++
++bool common_sampler_backend_safe(const struct common_sampler * gsmpl) {
++    if (!gsmpl) {
++        return true;
++    }
++    if (gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING) {
++        return false;
++    }
++    if (!gsmpl->grmr) {
++        return true;
++    }
++    if (!gsmpl->params.grammar_lazy) {
++        return false;
++    }
++    if (gsmpl->rbudget) {
++        const auto state = common_reasoning_budget_get_state(gsmpl->rbudget);
++        if (state != REASONING_BUDGET_IDLE && state != REASONING_BUDGET_DONE) {
++            return true;
++        }
++    }
++    return llama_sampler_grammar_is_awaiting_trigger(gsmpl->grmr);
++}
++
++void common_sampler_disable_backend(struct common_sampler * gsmpl) {
++    if (!gsmpl || !gsmpl->params.backend_sampling) {
++        return;
++    }
++    gsmpl->params.backend_sampling = false;
++    llama_sampler * cpu_chain = llama_sampler_clone(gsmpl->chain);
++    llama_sampler_free(gsmpl->chain);
++    gsmpl->chain = cpu_chain;
++}
++
+ static bool grammar_should_apply(struct common_sampler * gsmpl) {
+     if (!gsmpl->grmr) {
+         return false;
+@@ -634,8 +669,7 @@
+         if (id != LLAMA_TOKEN_NULL) {
+             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+ 
+-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
++            GGML_ASSERT(common_sampler_backend_safe(gsmpl) && "using active grammar or forcing reasoning budget in combination with backend sampling is not supported");
+ 
+             for (size_t i = 0; i < cur_p.size; ++i) {
+                 if (cur_p.data[i].id == id) {
+@@ -716,6 +750,12 @@
+         if (draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())) {
+             break;
+         }
++
++        // if the accepted token just activated a lazy grammar or reasoning-budget forcing,
++        // stop consuming pre-sampled backend draft tokens so the next decode runs on CPU.
++        if (gsmpl->params.backend_sampling && !common_sampler_backend_safe(gsmpl)) {
++            return result;
++        }
+     }
+ 
+     if (i == draft.size()) {
+@@ -803,6 +843,9 @@
+         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+             common_sampler_accept(gsmpl, draft[i], true);
+             result.push_back(draft[i]);
++            if (gsmpl->params.backend_sampling && !common_sampler_backend_safe(gsmpl)) {
++                return result;
++            }
+             continue;
+         }
+ 
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2072,11 +2072,14 @@
+             // TODO: check verify if this actually works with TTS
+             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+ 
+-            // TODO: tmp until backend sampling is fully implemented
+-            if (use_backend_sampling) {
+-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
++            // Patch 15: allow backend sampling while reasoning_budget / lazy grammar are inactive;
++            // keep slot.smpl->params.backend_sampling strictly in sync with ctx_tgt registration.
++            if (use_backend_sampling && common_sampler_backend_safe(slot.smpl.get()) &&
++                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()))) {
++                // registered on backend
+             } else {
+                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
++                common_sampler_disable_backend(slot.smpl.get());
+             }
+ 
+             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
+@@ -4801,6 +4804,16 @@
+ 
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
++        // Patch 15: demote any slot whose reasoning_budget is now FORCING, whose lazy grammar
++        // has triggered, or that is replaying a speculative checkpoint, back to CPU sampling.
++        for (auto & slot : slots) {
++            if (slot.smpl && common_sampler_backend_enabled(slot.smpl.get()) &&
++                (!common_sampler_backend_safe(slot.smpl.get()) || slot.spec_is_replay)) {
++                llama_set_sampler(ctx_tgt, slot.id, nullptr);
++                common_sampler_disable_backend(slot.smpl.get());
++            }
++        }
++
+         if (skip_layer_inp) {
+             llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
+         }

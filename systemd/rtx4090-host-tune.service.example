@@ -1,0 +1,17 @@
+# Copy to /etc/systemd/system/rtx4090-host-tune.service and update BDFs / warmup paths.
+[Unit]
+Description=Dual RTX 4090 Host P-Core Governor, NVML Power/Clock Tuning, IRQ Pinning & Page-Cache Warmup
+After=local-fs.target
+Before=qwen4-llama.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=RTX4090_OC_CONF=/etc/rtx4090-oc.conf
+Environment=RTX4090_PCORES=0-7
+Environment=RTX4090_IRQ_MAP=0000:02:00.0=0-3,0000:84:00.0=4-7
+Environment=RTX4090_WARMUP_FILES=/data/models/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL-OPT/Qwen4-35B-A3B-UD-Q8_K_XL-OPT-00002-of-00002.gguf:/data/models/Qwen4-35B-A3B-GGUF/mmproj-F16.gguf
+ExecStart=/usr/bin/python3 /usr/local/lib/rtx4090-safeguard/rtx4090-host-tune.py
+
+[Install]
+WantedBy=multi-user.target
