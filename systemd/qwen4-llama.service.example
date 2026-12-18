@@ -1,6 +1,6 @@
 # Copy to /etc/systemd/system/qwen4-llama.service and adjust User/Group, paths, and CPUAffinity.
 [Unit]
-Description=Qwen4-35B-A3B UD-Q8_K_XL-OPT Dual RTX 4090 CUDA SM89 Serial Layer-Split (200K x3 + Engram RAM + DFlash2 n_max=3 + ngram-mod 7 + P15/15b + OC 0)
+Description=Qwen4-35B-A3B UD-Q8_K_XL-OPT Dual RTX 4090 CUDA SM89 Serial Layer-Split (200K x3 + Engram RAM + DFlash2 n_max=3 + ngram-mod 7 + P15/15b + P16 HiCache 64G + OC 0)
 After=network-online.target rtx4090-host-tune.service rtx4090-thermal-guard.service
 Wants=network-online.target rtx4090-thermal-guard.service
 ConditionPathExists=!/var/lib/rtx4090-safeguard/tripped.json
@@ -28,6 +28,9 @@ ExecStart=/opt/qwen4-llama/build-cuda/bin/llama-server \
   -c 204800 -np 3 --kv-unified -b 4096 -ub 2048 \
   -ctk q8_0 -ctv q8_0 \
   --cache-ram 28672 --ctx-checkpoints 8 --checkpoint-min-step 16384 \
+  --cache-ram-small-mib 4096 \
+  --cache-disk-path /var/cache/llama-hicache --cache-disk-mib 65536 \
+  --cache-disk-min-tokens 16384 --cache-disk-io-cpus 8-23 --cache-disk-persist \
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
   --reasoning-budget 30720 \
   -t 8 -tb 8 -bs \
@@ -41,7 +44,7 @@ LimitCORE=0
 PrivateTmp=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/cache/cuda-jit
+ReadWritePaths=/var/cache/cuda-jit /var/cache/llama-hicache
 ReadOnlyPaths=/data/models /opt/qwen4-llama
 
 [Install]

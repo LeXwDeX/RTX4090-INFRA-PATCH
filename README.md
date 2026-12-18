@@ -2,7 +2,7 @@
 
 Custom dual NVIDIA GeForce RTX 4090 (`sm_89` / Ada Lovelace) CUDA build, server scheduling, backend sampling, and host-tuning stack for `ggml-org/llama.cpp` — engineered for lossless, stock-clock (`OC 0`), 24/7 **200K-context** inference of `Qwen4-35B-A3B` (`UD-Q8_K_XL-OPT` + `DFlash2-Q8_0` speculative decoding + DDR5-resident Engram + `ffmpeg` WebP multimodal decoding).
 
-> Sister / successor repository to [`LeXwDeX/7900XTX-INFRA-PATCH`](https://github.com/LeXwDeX/7900XTX-INFRA-PATCH) (`f5f5049`). It retains the exact 01–12 patch base (RDNA3-specific `#ifdef GGML_USE_HIP` / `GGML_CUDA_CC_IS_RDNA3_0` guards stay inactive on CUDA, while all backend-agnostic graph fusions, QSA sparse `kv_rows`, dual-scheduler graph reuse, and `DFlash2` hooks remain active on `sm_89`), adds the CUDA 13.0 `__shfl_up_sync` fix (`Patch 13`), unified-KV admission & two-tier anti-starvation (`Patch 14 / 14b`), dynamic GPU backend sampling under `--reasoning-budget` & lazy tool grammars (`Patch 15 / 15b`), plus sanitized host-tuning, thermal-guard, `gpu-unlock`, `ffmpeg` WebP decoding, and `systemd` deployment templates.
+> Sister / successor repository to [`LeXwDeX/7900XTX-INFRA-PATCH`](https://github.com/LeXwDeX/7900XTX-INFRA-PATCH) (`f5f5049`). It retains the exact 01–12 patch base (RDNA3-specific `#ifdef GGML_USE_HIP` / `GGML_CUDA_CC_IS_RDNA3_0` guards stay inactive on CUDA, while all backend-agnostic graph fusions, QSA sparse `kv_rows`, dual-scheduler graph reuse, and `DFlash2` hooks remain active on `sm_89`), adds the CUDA 13.0 `__shfl_up_sync` fix (`Patch 13`), unified-KV admission & two-tier anti-starvation (`Patch 14 / 14b`), dynamic GPU backend sampling under `--reasoning-budget` & lazy tool grammars (`Patch 15 / 15b`), a 4K/128K-aligned `O_DIRECT` NVMe L3 hierarchical prompt cache with E-core async spilling, dual-tier anti-pollution, hardware SSE4.2 `CRC32C`, and restart persistence (`Patch 16`), plus sanitized host-tuning, thermal-guard, `gpu-unlock`, `ffmpeg` WebP decoding, and `systemd` deployment templates.
 
 On a no-P2P dual RTX 4090 host (`sm_89`, PCIe Gen4 `x16 + x4`, `NODE` topology, CUDA `13.0`, driver `620.73.04` open, `gpu-unlock 1.1.1`, **stock `450W / Core +0 / Mem +0`**, serial layer split `-sm layer -ts 48,52`, `n_ctx=204800`, `-np 3 --kv-unified`, `q8_0` KV, stacked `draft-dflash2,ngram-mod` with `--spec-draft-n-max 3` and `ngram-mod 24/4/7`, `--reasoning-budget 30720`, `-bs`), live steady-state production traffic (1h42m, 283 requests with `ev_tok >= 30`, zero synthetic probes) reaches **`215.9 tok/s` `p50` (`12.34 ms/step`, `p90 240.3`)** at `c=1` and **`168.2 tok/s` `p50` (`16.88 ms/step`, `p90 196.3`)** at `c=2` with **`bs_warn = 0 / 283`**, **`621 / 1,031 MiB`** steady free VRAM headroom per card, `VmSwap = 0 kB`, and `0` Xid/OOM errors.
 
@@ -67,22 +67,23 @@ llama-server (P-cores 0-7, -t 8 -tb 8, -bs)
   ├── Text: -sm layer -ts 48,52
   │     ├── GPU 0 RTX 4090 (Gen4 x16, IRQ 0-3)
   │     ├── GPU 1 RTX 4090 (Gen4 x4,  IRQ 4-7, + DFlash2-Q8_0)
-  │     └── DDR5-6000 (token_embd default CPU + Engram Q8 ~20.27 GiB + 28 GiB --cache-ram)
+  │     ├── DDR5-6000 (token_embd default CPU + Engram Q8 ~20.27 GiB + L2 28 GiB --cache-ram [4 GiB small cap])
+  │     └── NVMe L3 HiCache (64 GiB 4K/128K-aligned O_DIRECT ring arena, E-core 8-23 async spill, CRC32C)
   └── Vision: --mmproj mmproj-F16.gguf --no-mmproj-offload (CPU)
         └── mtmd_helper_bitmap_init_impl
               ├── stb_image v2.34 (JPEG/PNG/BMP/GIF/TGA/PSD/HDR/PIC/PNM)
               └── ffprobe + ffmpeg subprocess (RIFF/WEBP single-frame still decode)
 ```
 
-### Patches (`patches/`, all verified `--fuzz=0` with 0 residual diff across 36 modified files)
+### Patches (`patches/`, all verified `--fuzz=0` with 0 residual diff across 42 modified/added files)
 
-Both the individual sequential series (`01`–`15b`) and the single combined `patches/rtx4090-sm89-full.patch` reproduce the exact 36-file patched tree against upstream `a4e5552dbbb8128d5a3335b7dafba40a45a24eac`. Checksums are tracked in `CHECKSUMS.sha256`.
+Both the individual sequential series (`01`–`16`) and the single combined `patches/rtx4090-sm89-full.patch` reproduce the exact patched tree against upstream `a4e5552dbbb8128d5a3335b7dafba40a45a24eac`. Checksums are tracked in `CHECKSUMS.sha256`.
 
 #### Shared Base (Patches `01`–`12`, from `7900XTX-INFRA-PATCH@f5f5049`)
 
 - `01-deltanet-qsa-sparse-rdna3.patch` through `12-rdna3-dflash2-qwen4.patch` — identical to [`LeXwDeX/7900XTX-INFRA-PATCH`](https://github.com/LeXwDeX/7900XTX-INFRA-PATCH) (see that repo's README for full per-patch RDNA3/generic notes). RDNA3-only paths are guarded by `GGML_USE_HIP` / `GGML_CUDA_CC_IS_RDNA3_0`; on CUDA `sm_89`, the major active wins are mHC/DeltaNet/shared-expert graph fusions (`02`, `07`, `09`), dual-scheduler graph reuse & multi-shape CUDA Graph keying (`03`), QSA zero-copy `GET_ROWS + LIGHTNING_INDEXER` (`04`), hybrid `rs_replay` fix for `ngram-mod` (`08`), deferred `wait_event` async GPU handoff (`10`), QSA sparse `kv_rows` attention for native `Q8_0` `fattn-vec` (`11`), and `DFlash2` `attn_mix` tap + anchor-row skip (`~884 MiB` saved on GPU 1) + pure-SWA prefill tail-skip (`12`).
 
-#### RTX 4090 / CUDA & Server Production Additions (Patches `13`–`15b`)
+#### RTX 4090 / CUDA & Server Production Additions (Patches `13`–`16`)
 
 - **`patches/13-cuda-shfl-up-sync.patch`** (`ggml/src/ggml-cuda/top-k.cu`):
   - Wraps two `__shfl_up(...)` calls introduced in Patch 05 with `#ifdef GGML_USE_HIP` / `#else __shfl_up_sync(0xffffffffu, ...)`, required for CUDA 13.0 compilation.
@@ -99,8 +100,14 @@ Both the individual sequential series (`01`–`15b`) and the single combined `pa
   - Cuts single-step latency by `~1.0–2.6 ms` with bit-identical greedy output (`+19.3%` `c=1` and `+37.0%` `c=2` on live traffic, only `+4 / +12 MiB` VRAM).
 - **`patches/15b-qwen4-lazy-tool-grammar.patch`** (`common/parsers/qwen3-coder.cpp`):
   - For non-`Qwen3-Coder`, non-continuation requests with `tool_choice=auto` and no `response_format`, switches tool-call grammar generation to a lazy single-token `<tool_call>` word trigger (`data.grammar_lazy = true`), allowing the `~42%` of traffic carrying tool definitions to stay on Patch 15's GPU backend sampling path until the model actually emits `<tool_call>`. Forced `required` / `json_schema` / continuation requests keep eager grammar enforcement.
+- **`patches/16-hicache-l3-nvme.patch`** (`tools/server/server-prompt-cache-disk.{h,cpp}`, `server-slot-sched.{h,cpp}`, `server-context.cpp`, `tools/server/CMakeLists.txt`, `common/common.h`, `common/arg.cpp`):
+  - Extends `llama-server`'s L1 (VRAM) + L2 (`--cache-ram`) prompt cache into an **L3 4K/128K-aligned `O_DIRECT` NVMe ring arena** (`--cache-disk-path`, `--cache-disk-mib`, `--cache-disk-min-tokens`, `--cache-disk-io-cpus`, `--cache-disk-persist`) plus **L2 small-entry anti-pollution** (`--cache-ram-small-mib`).
+  - **Storage layout & zero page-cache pollution**: preallocates a single contiguous `arena.bin` (`fallocate`) plus dual ping-pong superblocks (`super_a.bin` / `super_b.bin`). Every record starts on a `128 KiB` boundary (multiple of `4 KiB` and matching typical NVMe `max_hw_sectors_kb = 128 KiB`), streams forward in `4 MiB` `O_DIRECT` chunks (bypassing OS page cache so DDR5-resident Engram weights are never evicted), never splits across ring wraparound, and verifies every header/metadata/payload with runtime-dispatched hardware SSE4.2 `CRC32C` (`~9–11.5 GiB/s`).
+  - **E-core async spilling & dual-tier anti-pollution**: L2 evictions `std::move` into a bounded `4 GiB` async queue drained by a writer thread pinned via `pthread_setaffinity_np` to `--cache-disk-io-cpus 8-23` (main inference threads stay locked on P-cores `0–7`). Entries below `--cache-disk-min-tokens` (e.g. `16384`) stay inside a `--cache-ram-small-mib 4096` sub-pool in L2 and never touch SSD; multimodal entries containing `LLAMA_TOKEN_NULL` media chunks and runtime LoRA entries stay L1/L2-only.
+  - **Restart persistence**: hashes model/draft file metadata, layer/embedding/vocab dimensions, `n_ctx`, `-ctk/-ctv`, and `kv_unified` into a 128-bit fingerprint. On graceful shutdown (`SIGTERM`), hot idle slots and L2 entries flush to L3 and commit atomically; on restart with a matching fingerprint, persisted entries reload in milliseconds (model/KV changes auto-reset cleanly).
+  - **Measured on Samsung 990 EVO Plus 2TB (`ext4`, `64 GiB` arena = 37 extents)**: `O_DIRECT` 4 MiB sequential raw write `5.46 GiB/s`, read+CRC `3.55 GiB/s`, page-cache delta `< 1 MiB`; live `30.7K` prompt (`726.9 MiB` incl. 3 DeltaNet checkpoints) graceful spill `263.9 ms` (`2,754 MiB/s`), startup reload `3.8 ms`, cold-boot L3 NVMe restore `495.1 ms` (`1,468 MiB/s` incl. `78.1 ms` CRC + heap alloc) + `85.8 ms` GPU upload (cold `2,953 ms` → `742 ms` checkpoint-tail prefill, exact needle recall across `systemctl restart`).
 - **`patches/rtx4090-sm89-full.patch`**:
-  - All 36 modified files combined (Patches `01`–`15b`) in clean timestamp-stripped `-p1` unified diff format.
+  - All modified/added files combined (Patches `01`–`16`) in clean timestamp-stripped `-p1` unified diff format.
 
 ### Scripts, Configs, Systemd Units & Tools
 
@@ -206,6 +213,9 @@ taskset -c 0-7 /opt/qwen4-llama/build-cuda/bin/llama-server \
   -c 204800 -np 3 --kv-unified -b 4096 -ub 2048 \
   -ctk q8_0 -ctv q8_0 \
   --cache-ram 28672 --ctx-checkpoints 8 --checkpoint-min-step 16384 \
+  --cache-ram-small-mib 4096 \
+  --cache-disk-path /var/cache/llama-hicache --cache-disk-mib 65536 \
+  --cache-disk-min-tokens 16384 --cache-disk-io-cpus 8-23 --cache-disk-persist \
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
   --reasoning-budget 30720 \
   -t 8 -tb 8 -bs \
