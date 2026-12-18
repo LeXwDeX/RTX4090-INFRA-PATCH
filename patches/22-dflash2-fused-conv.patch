@@ -1,0 +1,250 @@
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -434,6 +434,7 @@
+         GGML_OP_SLEEP,
+ 
+         GGML_OP_SIGMOID_BACK,
++        GGML_OP_DFLASH2_CONV,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -2570,6 +2571,15 @@
+     //                       + sum_src residual[i, src, t]*comb[dst, src, t]
+     //   comb == NULL uses the identity: result[i, dst, t] = x[i, t]*post[dst, t] + residual[i, dst, t]
+     //
++    GGML_API struct ggml_tensor * ggml_dflash2_conv(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * hidden,
++            struct ggml_tensor  * dynamic,
++            struct ggml_tensor  * base,
++            int32_t               block_size,
++            int32_t               group_size,
++            int32_t               side);
++
+     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * x,
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1118,9 +1118,10 @@
+     "SLEEP",
+ 
+     "SIGMOID_BACK",
++    "DFLASH2_CONV",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1235,9 +1236,10 @@
+     "sleep(x)",
+ 
+     "sigmoid_back(x)",
++    "dflash2_conv(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -6784,6 +6786,39 @@
+         struct ggml_tensor  * gate,
+         float                 scale) {
+     return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true);
++}
++
++// ggml_dflash2_conv
++struct ggml_tensor * ggml_dflash2_conv(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * hidden,
++        struct ggml_tensor  * dynamic,
++        struct ggml_tensor  * base,
++        int32_t               block_size,
++        int32_t               group_size,
++        int32_t               side) {
++    GGML_ASSERT(hidden->type  == GGML_TYPE_F32);
++    GGML_ASSERT(dynamic->type == GGML_TYPE_F32);
++    GGML_ASSERT(base->type    == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(hidden));
++    GGML_ASSERT(ggml_is_contiguous(dynamic));
++    GGML_ASSERT(ggml_is_contiguous(base));
++    GGML_ASSERT(block_size > 0 && group_size > 0 && (side == 0 || side == 1));
++    GGML_ASSERT(hidden->ne[0] % group_size == 0);
++    const int64_t n_groups = hidden->ne[0] / group_size;
++    GGML_ASSERT(dynamic->ne[0] == n_groups * 4);
++    GGML_ASSERT(dynamic->ne[1] == hidden->ne[1]);
++    GGML_ASSERT(base->ne[0] == hidden->ne[0] && base->ne[1] == 2 && base->ne[2] == 2);
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden->ne[0], hidden->ne[1]);
++    result->op     = GGML_OP_DFLASH2_CONV;
++    result->src[0] = hidden;
++    result->src[1] = dynamic;
++    result->src[2] = base;
++
++    int32_t params[3] = { block_size, group_size, side };
++    ggml_set_op_params(result, params, sizeof(params));
++    return result;
+ }
+ 
+ // ggml_dsv4_hc_post
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2259,6 +2259,33 @@
+             {
+                 ggml_compute_forward_dsv4_hc_post(params, tensor);
+             } break;
++        case GGML_OP_DFLASH2_CONV:
++            {
++                if (params->ith == 0) {
++                    const struct ggml_tensor * h   = tensor->src[0];
++                    const struct ggml_tensor * dyn = tensor->src[1];
++                    const struct ggml_tensor * bas = tensor->src[2];
++                    const int32_t block_size = ggml_get_op_params_i32(tensor, 0);
++                    const int32_t group_size = ggml_get_op_params_i32(tensor, 1);
++                    const int32_t side       = ggml_get_op_params_i32(tensor, 2);
++                    const int64_t H = h->ne[0], n_tok = h->ne[1], ng = H / group_size;
++                    const float * hd = (const float *) h->data;
++                    const float * dd = (const float *) dyn->data;
++                    const float * bd = (const float *) bas->data;
++                    float * od       = (float *) tensor->data;
++                    for (int64_t t = 0; t < n_tok; ++t) {
++                        const float * dp = dd + t * (ng * 4) + side * (ng * 2);
++                        const float * bp = bd + side * (H * 2);
++                        const int prev = (block_size > 1 && (t % block_size) > 0);
++                        for (int64_t d = 0; d < H; ++d) {
++                            const int64_t g = d / group_size;
++                            float v = (dp[g] + bp[d]) * hd[t * H + d];
++                            if (prev) v += (dp[g + ng] + bp[H + d]) * hd[(t - 1) * H + d];
++                            od[t * H + d] = v;
++                        }
++                    }
++                }
++            } break;
+         case GGML_OP_TOP_K_MASK:
+             {
+                 ggml_compute_forward_top_k_mask(params, tensor);
+@@ -2445,6 +2472,7 @@
+         case GGML_OP_DSV4_HC_COMB:
+         case GGML_OP_DSV4_HC_PRE:
+         case GGML_OP_DSV4_HC_POST:
++        case GGML_OP_DFLASH2_CONV:
+         case GGML_OP_TOP_K_MASK:
+             {
+                 n_tasks = n_threads;
+@@ -3178,6 +3206,7 @@
+                     {
+                         cur = ggml_type_size(node->type)*(n_tasks + node->src[0]->ne[0]*n_tasks);
+                     } break;
++                case GGML_OP_DFLASH2_CONV: break;
+                 case GGML_OP_GATED_DELTA_NET:
+                     {
+                         const int64_t S_v  = node->src[2]->ne[0];
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2581,6 +2581,63 @@
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++static __global__ void dflash2_conv_f32_k2_vec4(
++        const float * __restrict__ hidden,
++        const float * __restrict__ dynamic,
++        const float * __restrict__ base,
++        float * __restrict__ dst,
++        int H4, int n_tok, int n_groups, int group_size, int block_size, int side) {
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    if (idx >= H4 * n_tok) return;
++    const int tok = idx / H4;
++    const int d4  = idx - tok * H4;
++    const int d   = d4 << 2;
++    const int H   = H4 << 2;
++    const int g   = d / group_size;
++
++    const float * dp = dynamic + (size_t)tok * (n_groups << 2) + side * (n_groups << 1);
++    const float * bp = base + (size_t)side * (H << 1);
++    const float d0   = dp[g];
++    const float4 b0  = reinterpret_cast<const float4 *>(bp)[d4];
++    const float4 h0  = reinterpret_cast<const float4 *>(hidden + (size_t)tok * H)[d4];
++
++    float4 out;
++    out.x = (d0 + b0.x) * h0.x;
++    out.y = (d0 + b0.y) * h0.y;
++    out.z = (d0 + b0.z) * h0.z;
++    out.w = (d0 + b0.w) * h0.w;
++
++    if (block_size > 1 && (tok % block_size) > 0) {
++        const float d1  = dp[g + n_groups];
++        const float4 b1 = reinterpret_cast<const float4 *>(bp + H)[d4];
++        const float4 h1 = reinterpret_cast<const float4 *>(hidden + (size_t)(tok - 1) * H)[d4];
++        out.x = fmaf(d1 + b1.x, h1.x, out.x);
++        out.y = fmaf(d1 + b1.y, h1.y, out.y);
++        out.z = fmaf(d1 + b1.z, h1.z, out.z);
++        out.w = fmaf(d1 + b1.w, h1.w, out.w);
++    }
++    reinterpret_cast<float4 *>(dst + (size_t)tok * H)[d4] = out;
++}
++
++static void ggml_cuda_op_dflash2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * h   = dst->src[0];
++    const ggml_tensor * dyn = dst->src[1];
++    const ggml_tensor * bas = dst->src[2];
++    const int32_t block_size = ggml_get_op_params_i32(dst, 0);
++    const int32_t group_size = ggml_get_op_params_i32(dst, 1);
++    const int32_t side       = ggml_get_op_params_i32(dst, 2);
++    const int H     = (int)h->ne[0];
++    const int n_tok = (int)h->ne[1];
++    const int H4    = H >> 2;
++    const int ng    = H / group_size;
++    const int total = H4 * n_tok;
++    const int threads = 256;
++    const int blocks  = (total + threads - 1) / threads;
++    dflash2_conv_f32_k2_vec4<<<blocks, threads, 0, ctx.stream()>>>(
++        (const float *)h->data, (const float *)dyn->data, (const float *)bas->data, (float *)dst->data,
++        H4, n_tok, ng, group_size, block_size, side);
++}
++
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+     switch (dst->op) {
+         case GGML_OP_ARGMAX:
+@@ -2913,6 +2970,9 @@
+         case GGML_OP_DSV4_HC_POST:
+             ggml_cuda_op_dsv4_hc_post(ctx, dst);
+             break;
++        case GGML_OP_DFLASH2_CONV:
++            ggml_cuda_op_dflash2_conv(ctx, dst);
++            break;
+         case GGML_OP_RWKV_WKV7:
+             ggml_cuda_op_rwkv_wkv7(ctx, dst);
+             break;
+@@ -4670,6 +4730,14 @@
+         case GGML_OP_DSV4_HC_PRE:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->type == GGML_TYPE_F32;
++        case GGML_OP_DFLASH2_CONV: {
++            const int32_t gs = ggml_get_op_params_i32(op, 1);
++            return op->type == GGML_TYPE_F32 &&
++                op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_F32 &&
++                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]) &&
++                (op->src[0]->ne[0] % 4 == 0) && (gs % 4 == 0) &&
++                (((uintptr_t)op->src[0]->data | (uintptr_t)op->src[2]->data) & 15) == 0;
++        }
+         case GGML_OP_DSV4_HC_POST:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -76,6 +76,12 @@
+     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
+         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+     }
++    if (kernel_size == 2 && hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 &&
++        base->type == GGML_TYPE_F32 && ggml_is_contiguous(base) &&
++        (hidden_size % 4 == 0) && (group_size % 4 == 0) &&
++        dynamic->ne[0] == n_groups * 4 && base->ne[0] == hidden_size && base->ne[1] == 2 && base->ne[2] == 2) {
++        return ggml_dflash2_conv(ctx0, hidden, dynamic, base, (int32_t)block_size, (int32_t)group_size, (int32_t)side);
++    }
+     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
+     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
+     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,

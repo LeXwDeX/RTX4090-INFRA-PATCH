@@ -1,0 +1,116 @@
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -379,7 +379,7 @@
+             n_cols, n_lo, view_offs_elem, n_rows, scale_val);
+ }
+ 
+-#if defined(GGML_USE_HIP)
++#if defined(GGML_USE_HIP) || !defined(GGML_USE_MUSA)
+ static __device__ __forceinline__ void dsv4_bf16x8_fma_dual(
+         const uint4 xv, const float4 y0, const float4 y1, float & acc0, float & acc1) {
+     acc0 = fmaf(__uint_as_float(xv.x << 16),         y0.x, acc0);
+@@ -471,7 +471,7 @@
+ 
+ void ggml_cuda_op_dsv4_mm_bf16_hc_pre(ggml_backend_cuda_context & ctx,
+         const ggml_tensor * mul_mat_node, ggml_tensor * hc_pre_node) {
+-#if defined(GGML_USE_HIP)
++#if defined(GGML_USE_HIP) || !defined(GGML_USE_MUSA)
+     const ggml_tensor * w_up = mul_mat_node->src[0];
+     const ggml_tensor * lo   = mul_mat_node->src[1];
+     const ggml_tensor * xn   = hc_pre_node->src[0];
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -139,7 +139,7 @@
+     //we only support fusion for ncols_dst = 1 (except RDNA3_0 BF16 gate+up+GLU up to ncols_dst = 4)
+     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+         const bool rdna3_bf16_glu =
+-            GGML_CUDA_CC_IS_RDNA3_0(cc) && warp_size == 32 &&
++            (GGML_CUDA_CC_IS_RDNA3_0(cc) || cc == GGML_CUDA_CC_ADA_LOVELACE) && warp_size == 32 &&
+             !has_bias && gate != nullptr &&
+             src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
+             dst->ne[1] <= 4 &&
+@@ -1252,7 +1252,7 @@
+     std::initializer_list<enum ggml_op> hc_mm_pre_ops = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+ 
+     if (is_equal(hc_mm_pre_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+-#if defined(GGML_USE_HIP)
++#if defined(GGML_USE_HIP) || !defined(GGML_USE_MUSA)
+         const int dev = ggml_cuda_get_device();
+         const int cc = ggml_cuda_info().devices[dev].cc;
+         const int warp_size = ggml_cuda_info().devices[dev].warp_size;
+@@ -1262,7 +1262,7 @@
+         const ggml_tensor * w_up   = mm->src[0];
+         const ggml_tensor * lo     = mm->src[1];
+         const ggml_tensor * xn     = hc_pre->src[0];
+-        if (GGML_CUDA_CC_IS_RDNA3_0(cc) && warp_size == 32 &&
++        if ((GGML_CUDA_CC_IS_RDNA3_0(cc) || cc == GGML_CUDA_CC_ADA_LOVELACE) && warp_size == 32 &&
+             ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 1, 1}}) &&
+             ggml_get_op_params_i32(hc_pre, 1) != 0 &&
+             w_up->type == GGML_TYPE_BF16 && lo->type == GGML_TYPE_F32 &&
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -448,7 +448,7 @@
+ }
+ 
+ 
+-#if defined(GGML_USE_HIP)
++#if defined(GGML_USE_HIP) || !defined(GGML_USE_MUSA)
+ static __device__ __forceinline__ void mmvf_bf16x8_fma_dual(
+         const uint4 xv, const float4 y0, const float4 y1, float & acc0, float & acc1) {
+     acc0 = fmaf(__uint_as_float(xv.x << 16),         y0.x, acc0);
+@@ -793,14 +793,14 @@
+     const int device = ggml_cuda_get_device();
+     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+ 
+-#if defined(GGML_USE_HIP)
++#if defined(GGML_USE_HIP) || !defined(GGML_USE_MUSA)
+     if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float> && !is_multi_token_id && ncols_dst <= 8) {
+         const int cc = ggml_cuda_info().devices[device].cc;
+         const bool any_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                 fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+         const bool gate_only_fusion = (ncols_dst <= 4) && fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                                       fusion.x_scale == nullptr && fusion.gate_scale == nullptr;
+-        if (GGML_CUDA_CC_IS_RDNA3_0(cc) && warp_size == 32 && ids == nullptr &&
++        if ((GGML_CUDA_CC_IS_RDNA3_0(cc) || cc == GGML_CUDA_CC_ADA_LOVELACE) && warp_size == 32 && ids == nullptr &&
+             (!any_fusion || gate_only_fusion) &&
+             (ncols % 8 == 0) && (stride_row % 8 == 0) && (stride_col_y % 8 == 0) &&
+             (stride_channel_x % 8 == 0) && (stride_channel_y % 8 == 0) &&
+@@ -852,7 +852,7 @@
+         const int cc = ggml_cuda_info().devices[device].cc;
+         const bool any_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                 fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+-        if (GGML_CUDA_CC_IS_RDNA3_0(cc) && warp_size == 32 && ids == nullptr && !any_fusion &&
++        if ((GGML_CUDA_CC_IS_RDNA3_0(cc) || cc == GGML_CUDA_CC_ADA_LOVELACE) && warp_size == 32 && ids == nullptr && !any_fusion &&
+             ncols >= 1024 && (ncols % 4 == 0) && (stride_row % 4 == 0) && (stride_col_y % 4 == 0) &&
+             (stride_channel_x % 4 == 0) && (stride_channel_y % 4 == 0) &&
+             (stride_sample_x % 4 == 0) && (stride_sample_y % 4 == 0) &&
+@@ -1101,7 +1101,7 @@
+ 
+     if (fusion) {
+         GGML_ASSERT( !ids || dst->ne[2] == 1);
+-        GGML_ASSERT(  ids || dst->ne[1] == 1 || (GGML_CUDA_CC_IS_RDNA3_0(cc) && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->ne[1] <= 4 && fusion->gate != nullptr && fusion->x_bias == nullptr && fusion->gate_bias == nullptr));
++        GGML_ASSERT(  ids || dst->ne[1] == 1 || ((GGML_CUDA_CC_IS_RDNA3_0(cc) || cc == GGML_CUDA_CC_ADA_LOVELACE) && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->ne[1] <= 4 && fusion->gate != nullptr && fusion->x_bias == nullptr && fusion->gate_bias == nullptr));
+         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_F8_E4M3);
+         if (fusion->x_bias) {
+             GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
+@@ -1301,6 +1301,9 @@
+     switch (type_src0) {
+         case GGML_TYPE_F32:
+             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
++                if (cc == GGML_CUDA_CC_ADA_LOVELACE && src0_ne[1] <= 512 && src0_ne[0] >= 1024 && ne11 <= 8) {
++                    return true;
++                }
+                 if (ampere_mma_available(cc)) {
+                     return ne11 <= 3;
+                 }
+@@ -1350,6 +1353,10 @@
+             return ne11 <= MMVF_MAX_BATCH_SIZE;
+         case GGML_TYPE_BF16:
+             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
++                if (cc == GGML_CUDA_CC_ADA_LOVELACE && ne11 <= 8 && (src0_ne[0] % 8 == 0) &&
++                    (src0_ne[1] <= 512 || (src0_ne[0] == 256 && src0_ne[1] <= 8192))) {
++                    return true;
++                }
+                 const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
+                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
+                 if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {

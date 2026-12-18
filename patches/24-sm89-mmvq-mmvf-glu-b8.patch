@@ -1,0 +1,102 @@
+--- a/ggml/src/ggml-cuda/fusion.cuh
++++ b/ggml/src/ggml-cuda/fusion.cuh
+@@ -4,7 +4,7 @@
+ #include "ggml-backend-impl.h"
+ 
+ // whether a mat-vec node can use the fused MMVQ path
+-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
++bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool allow_q8_glu_multi = false);
+ 
+ // try and fuse nodes starting at node i and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -142,7 +142,7 @@
+             (GGML_CUDA_CC_IS_RDNA3_0(cc) || cc == GGML_CUDA_CC_ADA_LOVELACE) && warp_size == 32 &&
+             !has_bias && gate != nullptr &&
+             src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
+-            dst->ne[1] <= 4 &&
++            dst->ne[1] <= (cc == GGML_CUDA_CC_ADA_LOVELACE ? 8 : 4) &&
+             (src0->ne[0] % 8 == 0) &&
+             ((src0->nb[1] / ggml_type_size(src0->type)) % 8 == 0) &&
+             ((src1->nb[1] / ggml_type_size(src1->type)) % 8 == 0) &&
+@@ -167,7 +167,7 @@
+     return use_mul_mat_vec_f;
+ }
+ 
+-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
++bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, bool allow_q8_glu_multi) {
+     ggml_tensor *       src0 = tensor->src[0];
+     ggml_tensor *       src1 = tensor->src[1];
+     const ggml_tensor * dst  = tensor;
+@@ -184,9 +184,13 @@
+     if (cc < GGML_CUDA_CC_VOLTA) {
+         return false;
+     }
+-    //we only support fusion for ncols_dst = 1
++    //we only support fusion for ncols_dst = 1 (except Ada Q8_0 gate+up+GLU up to ncols_dst = 8)
+     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+-        return false;
++        const bool ada_q8_glu = allow_q8_glu_multi && cc == GGML_CUDA_CC_ADA_LOVELACE &&
++                                src0->type == GGML_TYPE_Q8_0 && dst->ne[1] >= 2 && dst->ne[1] <= 8;
++        if (!ada_q8_glu) {
++            return false;
++        }
+     }
+ 
+     if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
+@@ -3142,7 +3146,8 @@
+                 break;
+             }
+ 
+-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
++            const bool no_scale = ggml_get_src_scale(up, 0) == nullptr && ggml_get_src_scale(gate, 0) == nullptr;
++            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, /*allow_q8_glu_multi=*/no_scale)) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate       = gate->src[0];
+                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -798,7 +798,7 @@
+         const int cc = ggml_cuda_info().devices[device].cc;
+         const bool any_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                 fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+-        const bool gate_only_fusion = (ncols_dst <= 4) && fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
++        const bool gate_only_fusion = (ncols_dst <= (cc == GGML_CUDA_CC_ADA_LOVELACE ? 8 : 4)) && fusion.gate != nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                                       fusion.x_scale == nullptr && fusion.gate_scale == nullptr;
+         if ((GGML_CUDA_CC_IS_RDNA3_0(cc) || cc == GGML_CUDA_CC_ADA_LOVELACE) && warp_size == 32 && ids == nullptr &&
+             (!any_fusion || gate_only_fusion) &&
+@@ -1101,7 +1101,7 @@
+ 
+     if (fusion) {
+         GGML_ASSERT( !ids || dst->ne[2] == 1);
+-        GGML_ASSERT(  ids || dst->ne[1] == 1 || ((GGML_CUDA_CC_IS_RDNA3_0(cc) || cc == GGML_CUDA_CC_ADA_LOVELACE) && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->ne[1] <= 4 && fusion->gate != nullptr && fusion->x_bias == nullptr && fusion->gate_bias == nullptr));
++        GGML_ASSERT(  ids || dst->ne[1] == 1 || ((GGML_CUDA_CC_IS_RDNA3_0(cc) || cc == GGML_CUDA_CC_ADA_LOVELACE) && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->ne[1] <= (cc == GGML_CUDA_CC_ADA_LOVELACE ? 8 : 4) && fusion->gate != nullptr && fusion->x_bias == nullptr && fusion->gate_bias == nullptr));
+         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_F8_E4M3);
+         if (fusion->x_bias) {
+             GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1179,7 +1179,7 @@
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+-    if constexpr (c_ncols_dst == 1) {
++    if constexpr (c_ncols_dst == 1 || (type == GGML_TYPE_Q8_0 && c_ncols_dst <= 8)) {
+         if (has_fusion) {
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+             ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
+@@ -1876,7 +1876,12 @@
+     if (fusion) {
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+-        GGML_ASSERT(  ids || dst->ne[1] == 1);
++        const bool ada_q8_glu = cc == GGML_CUDA_CC_ADA_LOVELACE && src0->type == GGML_TYPE_Q8_0 &&
++                                dst->ne[1] >= 1 && dst->ne[1] <= 8 &&
++                                fusion->gate != nullptr && fusion->x_bias == nullptr &&
++                                fusion->gate_bias == nullptr && fusion->x_scale == nullptr &&
++                                fusion->gate_scale == nullptr;
++        GGML_ASSERT(  ids || dst->ne[1] == 1 || ada_q8_glu);
+         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
+         // non-negligible for some models such as gpt-oss-20b
+         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);

@@ -1,0 +1,20 @@
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -494,7 +494,7 @@
+         if (halve_iters && type == GGML_TYPE_Q8_0 && ncols_dst >= 2 && ncols_dst <= 8) {
+             return 8;
+         }
+-        return ncols_dst <= 4 ? 4 : (ncols_dst <= 8 ? 2 : 1);
++        return ncols_dst <= 8 ? 4 : 1;
+     }
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+@@ -677,7 +677,7 @@
+             return mmvq_two_rows_ncols1(type) ? 2 : 1;
+         }
+         if (ncols_dst >= 2 && ncols_dst <= 8) {
+-            return type == GGML_TYPE_Q8_0 ? 1 : 2;
++            return (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0) ? 1 : 2;
+         }
+         return 1;
+     }

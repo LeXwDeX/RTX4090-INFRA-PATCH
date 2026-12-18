@@ -2,9 +2,9 @@
 
 Custom dual NVIDIA GeForce RTX 4090 (`sm_89` / Ada Lovelace) CUDA build, server scheduling, backend sampling, and host-tuning stack for `ggml-org/llama.cpp` — engineered for lossless, stock-clock (`OC 0`), 24/7 **200K-context** inference of `Qwen4-35B-A3B` (`UD-Q8_K_XL-OPT` + `DFlash2-Q8_0` speculative decoding + DDR5-resident Engram + `ffmpeg` WebP multimodal decoding).
 
-> Sister / successor repository to [`LeXwDeX/7900XTX-INFRA-PATCH`](https://github.com/LeXwDeX/7900XTX-INFRA-PATCH) (`f5f5049`). It retains the exact 01–12 patch base (RDNA3-specific `#ifdef GGML_USE_HIP` / `GGML_CUDA_CC_IS_RDNA3_0` guards stay inactive on CUDA, while all backend-agnostic graph fusions, QSA sparse `kv_rows`, dual-scheduler graph reuse, and `DFlash2` hooks remain active on `sm_89`), adds the CUDA 13.0 `__shfl_up_sync` fix (`Patch 13`), unified-KV admission & two-tier anti-starvation (`Patch 14 / 14b`), dynamic GPU backend sampling under `--reasoning-budget` & lazy tool grammars (`Patch 15 / 15b`), a 4K/128K-aligned `O_DIRECT` NVMe L3 hierarchical prompt cache with E-core async spilling, dual-tier anti-pollution, hardware SSE4.2 `CRC32C`, and restart persistence (`Patch 16`), plus sanitized host-tuning, thermal-guard, `gpu-unlock`, `ffmpeg` WebP decoding, and `systemd` deployment templates.
+> Sister / successor repository to [`LeXwDeX/7900XTX-INFRA-PATCH`](https://github.com/LeXwDeX/7900XTX-INFRA-PATCH) (`f5f5049`). It retains the exact 01–12 patch base (RDNA3-specific `#ifdef GGML_USE_HIP` / `GGML_CUDA_CC_IS_RDNA3_0` guards stay inactive on CUDA, while all backend-agnostic graph fusions, QSA sparse `kv_rows`, dual-scheduler graph reuse, and `DFlash2` hooks remain active on `sm_89`), adds the CUDA 13.0 `__shfl_up_sync` fix (`Patch 13`), unified-KV admission & two-tier anti-starvation (`Patch 14 / 14b`), dynamic GPU backend sampling under `--reasoning-budget` & lazy tool grammars (`Patch 15 / 15b`), a 4K/128K-aligned `O_DIRECT` NVMe L3 hierarchical prompt cache with E-core async spilling, dual-tier anti-pollution, hardware SSE4.2 `CRC32C`, and restart persistence (`Patch 16`), and the **Ada Lovelace (`sm_89`) native CUDA kernel + DFlash2 fusion stack (`Patches 17–26`)** — bringing full-precision (`Q8_0` target LM head, `q8_0` KV) single-stream decode step latency down to **`9.98–10.57 ms/step`** (sub-10 ms/step in production!) with bit-identical outputs across all 18 deterministic/seeded benchmark tiers, plus sanitized host-tuning, thermal-guard, `gpu-unlock`, `ffmpeg` WebP decoding, and `systemd` deployment templates.
 
-On a no-P2P dual RTX 4090 host (`sm_89`, PCIe Gen4 `x16 + x4`, `NODE` topology, CUDA `13.0`, driver `620.73.04` open, `gpu-unlock 1.1.1`, **stock `450W / Core +0 / Mem +0`**, serial layer split `-sm layer -ts 48,52`, `n_ctx=204800`, `-np 3 --kv-unified`, `q8_0` KV, stacked `draft-dflash2,ngram-mod` with `--spec-draft-n-max 3` and `ngram-mod 24/4/7`, `--reasoning-budget 30720`, `-bs`), live steady-state production traffic (1h42m, 283 requests with `ev_tok >= 30`, zero synthetic probes) reaches **`215.9 tok/s` `p50` (`12.34 ms/step`, `p90 240.3`)** at `c=1` and **`168.2 tok/s` `p50` (`16.88 ms/step`, `p90 196.3`)** at `c=2` with **`bs_warn = 0 / 283`**, **`621 / 1,031 MiB`** steady free VRAM headroom per card, `VmSwap = 0 kB`, and `0` Xid/OOM errors.
+On a no-P2P dual RTX 4090 host (`sm_89`, PCIe Gen4 `x16 + x4`, `NODE` topology, CUDA `13.0`, driver `620.73.04` open, `gpu-unlock 1.1.1`, **stock `450W / Core +0 / Mem +0`**, serial layer split `-sm layer -ts 48,52`, `n_ctx=204800`, `-np 3 --kv-unified`, `q8_0` KV, stacked `draft-dflash2,ngram-mod` with `--spec-draft-n-max 3` and `ngram-mod 24/4/7`, `--reasoning-budget 30720`, `-bs`), the full `01–26` stack + `dhead147k-q40` lossless speculative draft head reaches **`352.5–362.5 tok/s`** (`10.16–10.19 ms/step`) on `T0_CODE`, **`337.0–346.5 tok/s`** (`10.05–10.31 ms/step`) on `T1_TOOLS`, **`181.9–201.9 tok/s`** (**`9.98–10.04 ms/step`**) on `T1_PROSE`, **`327.1 tok/s`** aggregate on `2WAY_MIX`, **`206.4 / 243.2 tok/s`** on `67K / 130K` needle recall (`PASS`), with **`bs_warn = 0`**, **`719 / 1,097 MiB`** steady hot free VRAM headroom per card, `VmSwap = 0 kB`, and `0` Xid/OOM errors.
 
 ---
 
@@ -35,22 +35,36 @@ On a no-P2P dual RTX 4090 host (`sm_89`, PCIe Gen4 `x16 + x4`, `NODE` topology, 
 - `bs_warn = 0 / 283` (100% of live requests kept GPU backend sampling active via Patch 15/15b).
 - Pre-Patch 15/15b live baselines: `c=1` `181.0 tok/s` (`16.51 ms/step`), `c=2` `122.8 tok/s` (`25.10 ms/step`).
 
-### 2. Synthetic Verification Probes (Post-Patch 15/15b + `n_max=3`)
+### 2. Full Stack Benchmarks: Patches `17`–`26` (`sm_89` Native Kernels + `DFlash2` Fusion + `dhead147k-q40`)
 
-| Tier | Throughput | Notes |
-|---|---:|---|
-| **`T1_PROSE`** | `163.4–187.3 tok/s` | `11.5–12.3 ms/step` (down from `15.1–16.6 ms/step`) |
-| **`T1_TOOLS`** | `268.4 tok/s` | `tool_choice=auto` lazy grammar hitting Patch 15 |
-| **`T1_EDIT`** | `295.9 tok/s` | Stacked `draft-dflash2,ngram-mod 24/4/7` |
-| **`67K` Long Context** | `198.9 tok/s` | Needle recall `PASS` |
-| **`130K` Long Context** | `192.2 tok/s` | Needle recall `PASS` |
-| **`2WAY_MIX` Concurrent** | `318.9 tok/s` agg | Wall clock `4.04s → 3.15s` |
+Measured on `qwen4-llama.service` (`OC 0` `450W/+0/+0`, `200K` `-np 3 --kv-unified`, `q8_0` KV, `-bs`, client pinned to E-cores `8–23` so it never contends with `llama-server` on P-cores `0–7`), comparing pre-`17–26` (`Patches 01–16`) vs `Patches 01–26`:
+
+| Case (512 tok, 2 runs) | Pre-`17–26` `step_ms` (`dec t/s`) | **`Patches 01–26` `step_ms` (`dec t/s`)** | Step Delta | Output Verification |
+|---|---:|---:|---:|---|
+| **`T0_CODE`** (`temp=0`) | `11.75 / 11.96` (`314.3 / 373.8`) | **`10.16 / 10.19`** (`352.5 / 362.5`) | **`-1.59 / -1.77 ms`** | Bit-identical SHA vs `01–22` |
+| **`T0_CODE_THINK`** (`temp=0`) | `11.51 / 11.88` (`295.7 / 292.4`) | **`10.03 / 10.25`** (`328.5 / 347.6`) | **`-1.48 / -1.63 ms`** | Bit-identical SHA |
+| **`T1_CODE_NORB`** (`temp=1, seed=42`) | `11.55 / 11.55` | **`9.99 / 10.18`** (`289.8 / 329.4`) | **`-1.56 / -1.37 ms`** | Bit-identical SHA (`<10 ms`!) |
+| **`T1_CODE_NT`** (`temp=1, seed=42`) | `11.61 / 11.67` | **`10.01 / 10.05`** (`327.1 / 316.8`) | **`-1.60 / -1.62 ms`** | Bit-identical SHA |
+| **`T1_CODE_NT_NORB`** | `11.70 / 11.72` | **`10.03 / 10.16`** (`323.4 / 343.7`) | **`-1.67 / -1.56 ms`** | Bit-identical SHA |
+| **`T1_TOOLS`** (`tool_choice=auto`) | `11.73 / 11.65` (`291.9 / 286.2`) | **`10.05 / 10.31`** (`346.5 / 337.0`) | **`-1.68 / -1.34 ms`** | Bit-identical SHA, `bs_warn=[]` |
+| **`T1_EDIT_NT`** | `11.91 / 11.97` (`275.8 / 276.7`) | **`10.44 / 10.57`** (`310.7 / 317.2`) | **`-1.47 / -1.40 ms`** | Bit-identical SHA |
+| **`T1_PROSE`** (CN prose, `temp=1`) | `11.32 / 11.49` (`171.0 / 166.8`) | **`10.04 / 9.98`** (`201.9 / 181.9`) | **`-1.28 / -1.51 ms`** | Bit-identical SHA (`<10 ms`!) |
+
+Additional functional, concurrent, and long-context verification on `Patches 01–26`:
+
+| Probe | Result | Notes |
+|---|---|---|
+| **`2WAY_MIX_WARM`** (`2 × 256` tok) | **`327.1 tok/s` agg** (`wall=1.565s`) | `s0=193.7`, `s1=228.9` (vs `275–284 tok/s` on `01–22`, **`+15–19%`** from Patches `24–26` `B=8` fusion + `Q8_1` cache) |
+| **`3WAY_MIX_WARM`** (`3 × 256` tok) | **`314.7–319.1 tok/s` agg** (`wall=2.44s`) | Isolated/clean idle; `285.2 tok/s` under concurrent traffic |
+| **`67K` Long Context Needle** (`57,263` tok) | **`PASS`** (`pp=12,083`, **`dec=206.4 tok/s`**) | Exact needle recall |
+| **`130K` Long Context Needle** (`114,464` tok) | **`PASS`** (`pp=11,649`, **`dec=243.2 tok/s`**) | Exact needle recall |
+| **Multimodal (`verify-webp.py`)** | **`PASS`** (`VP8 0.33s`, `VP8L 0.28s`) | Exact color recognition on lossy + lossless WebP |
 | **Multi-Agent RAM Cache (`6 × 48K`)** | `0.62s` avg restore | `288K` total `> 204.8K` GPU pool; `6/6` cache hit (`48,067` tok), `0` evictions |
 
 ### 3. Steady-State VRAM Telemetry (`200K`, `-ub 2048`, `433 MiB` driver reserved/card)
 
 - **Cold startup idle**: `GPU 0` `23,106 / 24,564 MiB` (`1,027 MiB` free), `GPU 1` `22,550 / 24,564 MiB` (`1,583 MiB` free).
-- **Hot steady state (after CUDA Graph expansion)**: `GPU 0` `23,512 / 24,564 MiB` (**`621 MiB` free**), `GPU 1` `23,102 / 24,564 MiB` (**`1,031 MiB` free**), `VmSwap = 0 kB`, `0` Xid/OOM errors.
+- **Hot steady state (`Patches 01–26` + `dhead147k-q40`, after CUDA Graph expansion & 130K prefill)**: `GPU 0` `23,414 / 24,564 MiB` (**`719 MiB` free** — `+98 MiB` more headroom than `01–16`!), `GPU 1` `23,036 / 24,564 MiB` (**`1,097 MiB` free** — `+66 MiB` more headroom!), `VmSwap = 0 kB`, `0` Xid/OOM errors.
 - Recommended 24/7 safety floor: keep `GPU 0` hot free VRAM `>= 500 MiB`.
 
 ---
@@ -75,15 +89,15 @@ llama-server (P-cores 0-7, -t 8 -tb 8, -bs)
               └── ffprobe + ffmpeg subprocess (RIFF/WEBP single-frame still decode)
 ```
 
-### Patches (`patches/`, all verified `--fuzz=0` with 0 residual diff across 42 modified/added files)
+### Patches (`patches/`, all verified `--fuzz=0` with 0 residual diff across 46 modified/added files)
 
-Both the individual sequential series (`01`–`16`) and the single combined `patches/rtx4090-sm89-full.patch` reproduce the exact patched tree against upstream `a4e5552dbbb8128d5a3335b7dafba40a45a24eac`. Checksums are tracked in `CHECKSUMS.sha256`.
+Both the individual sequential series (`01`–`26`, 28 patch files) and the single combined `patches/rtx4090-sm89-full.patch` reproduce the exact patched tree against upstream `a4e5552dbbb8128d5a3335b7dafba40a45a24eac`. Checksums are tracked in `CHECKSUMS.sha256`.
 
 #### Shared Base (Patches `01`–`12`, from `7900XTX-INFRA-PATCH@f5f5049`)
 
 - `01-deltanet-qsa-sparse-rdna3.patch` through `12-rdna3-dflash2-qwen4.patch` — identical to [`LeXwDeX/7900XTX-INFRA-PATCH`](https://github.com/LeXwDeX/7900XTX-INFRA-PATCH) (see that repo's README for full per-patch RDNA3/generic notes). RDNA3-only paths are guarded by `GGML_USE_HIP` / `GGML_CUDA_CC_IS_RDNA3_0`; on CUDA `sm_89`, the major active wins are mHC/DeltaNet/shared-expert graph fusions (`02`, `07`, `09`), dual-scheduler graph reuse & multi-shape CUDA Graph keying (`03`), QSA zero-copy `GET_ROWS + LIGHTNING_INDEXER` (`04`), hybrid `rs_replay` fix for `ngram-mod` (`08`), deferred `wait_event` async GPU handoff (`10`), QSA sparse `kv_rows` attention for native `Q8_0` `fattn-vec` (`11`), and `DFlash2` `attn_mix` tap + anchor-row skip (`~884 MiB` saved on GPU 1) + pure-SWA prefill tail-skip (`12`).
 
-#### RTX 4090 / CUDA & Server Production Additions (Patches `13`–`16`)
+#### RTX 4090 / CUDA & Server Production Additions (Patches `13`–`26`)
 
 - **`patches/13-cuda-shfl-up-sync.patch`** (`ggml/src/ggml-cuda/top-k.cu`):
   - Wraps two `__shfl_up(...)` calls introduced in Patch 05 with `#ifdef GGML_USE_HIP` / `#else __shfl_up_sync(0xffffffffu, ...)`, required for CUDA 13.0 compilation.
@@ -106,8 +120,28 @@ Both the individual sequential series (`01`–`16`) and the single combined `pat
   - **E-core async spilling & dual-tier anti-pollution**: L2 evictions `std::move` into a bounded `4 GiB` async queue drained by a writer thread pinned via `pthread_setaffinity_np` to `--cache-disk-io-cpus 8-23` (main inference threads stay locked on P-cores `0–7`). Entries below `--cache-disk-min-tokens` (e.g. `16384`) stay inside a `--cache-ram-small-mib 4096` sub-pool in L2 and never touch SSD; multimodal entries containing `LLAMA_TOKEN_NULL` media chunks and runtime LoRA entries stay L1/L2-only.
   - **Restart persistence**: hashes model/draft file metadata, layer/embedding/vocab dimensions, `n_ctx`, `-ctk/-ctv`, and `kv_unified` into a 128-bit fingerprint. On graceful shutdown (`SIGTERM`), hot idle slots and L2 entries flush to L3 and commit atomically; on restart with a matching fingerprint, persisted entries reload in milliseconds (model/KV changes auto-reset cleanly).
   - **Measured on Samsung 990 EVO Plus 2TB (`ext4`, `64 GiB` arena = 37 extents)**: `O_DIRECT` 4 MiB sequential raw write `5.46 GiB/s`, read+CRC `3.55 GiB/s`, page-cache delta `< 1 MiB`; live `30.7K` prompt (`726.9 MiB` incl. 3 DeltaNet checkpoints) graceful spill `263.9 ms` (`2,754 MiB/s`), startup reload `3.8 ms`, cold-boot L3 NVMe restore `495.1 ms` (`1,468 MiB/s` incl. `78.1 ms` CRC + heap alloc) + `85.8 ms` GPU upload (cold `2,953 ms` → `742 ms` checkpoint-tail prefill, exact needle recall across `systemctl restart`).
+- **`patches/17-sm89-bf16-f32-mmvf-3c.patch`** (`ggml/src/ggml-cuda/{dsv4-hc.cu,fusion.cu,mmvf.cu}`):
+  - Enables the 128-bit vectorized `BF16 × F32` `MMVF` kernel (`mul_mat_vec_bf16_rdna3_{coop,wave}`) and fused `3C` mHC pre-projection (`dsv4_mm_bf16_hc_pre`) on `GGML_CUDA_CC_ADA_LOVELACE` (`sm_89`). Replaces cuBLAS/generic fallback on `BF16` decode GEMVs (`B=1..8`), cutting `~0.35 ms/step`.
+- **`patches/18-sm89-q8-mmvq-rpb1-nw8.patch`** (`ggml/src/ggml-cuda/mmvq.cu`):
+  - Adds an Ada Lovelace (`sm_89`) `Q8_0` `MMVQ` launch-parameter path (`rows_per_block=1`, `nwarps=8` / `256` threads for `B=2..8` when `K >= 1024`), lifting RTX 4090 effective HBM/GDDR6X bandwidth utilization on `Q8_0` projections and saving `~0.25 ms/step`.
+- **`patches/19-dflash2-d2t-prescatter.patch`** (`src/models/{models.h,dflash.cpp,dflash2.cpp}`):
+  - Allows `DFlash2` draft models to ship their own quantized/pruned `output.weight` plus an optional `i32` `d2t` (draft-to-target token ID) table, pre-scattering `d2t` indices cleanly without touching the target model's lossless `Q8_0` 248K `output.weight`. Paired with `tools/make_dflash2_head.cpp` (`147k` vocab covering all English/code + all 49,133 CJK + all 276 special tokens in `Q4_0`), cuts draft LM head compute by **`~68%`** (`-0.65 ms/step`) while preserving **100% lossless target rejection sampling**.
+- **`patches/20-sm89-topk-fast11.patch`** (`ggml/src/ggml-cuda/top-k.cu`):
+  - Enables the fast warp-level `top-k` path (`fast11`) on `GGML_CUDA_CC_ADA_LOVELACE` (`sm_89`) for QSA lightning-indexer & MoE routing selection.
+- **`patches/21-sm89-mmvq-q40-nw4.patch`** (`ggml/src/ggml-cuda/mmvq.cu`):
+  - Tunes `Q4_0` `MMVQ` on Ada (`sm_89`) to `nwarps=4`, `rows_per_block=1` for `B=1..8`, directly accelerating the `Q4_0` DFlash2 draft LM head (`147,732 × 2048`).
+- **`patches/22-dflash2-fused-conv.patch`** (`ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `src/models/dflash2.cpp`):
+  - Introduces `GGML_OP_DFLASH2_CONV` (`dflash2_conv_f32_kernel` + CPU fallback), fusing the multi-step DFlash2 causal convolution & mixing graph (`~420` nodes collapsed -> `dflash2_lattice` graph drops from `699` nodes / `945 us` to `279` nodes / `759 us`, `-186 us/step`).
+- **`patches/23-sm89-dflash2-fused-selector.patch`** (`ggml/include/ggml.h`, `ggml/src/ggml.c`, `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `src/models/dflash2.cpp`):
+  - Introduces `GGML_OP_DFLASH2_SELECTOR` (`dflash2_selector_q8_0_kernel` + CPU fallback), fusing the entire DFlash2 pairwise candidate selector lattice (~56 ops -> 1 CUDA kernel; `dflash2_lattice` drops further to `223` nodes / `722 us`).
+- **`patches/24-sm89-mmvq-mmvf-glu-b8.patch`** (`ggml/src/ggml-cuda/{fusion.cuh,fusion.cu,mmvf.cu,mmvq.cu}`):
+  - Extends fused `gate + up + GLU` execution on `sm_89` to `Q8_0` `MMVQ` (`B=2..8`) and `BF16` `MMVF` (`B=5..8`), fusing DFlash2 `q8_0` FFN layers (`5×/step`) and 2-way concurrent / `ngram-mod` `B=8` `BF16` FFN layers (`+22/+26 MiB` VRAM freed, major `2WAY`/`3WAY` boost).
+- **`patches/25-sm89-q81-quant-cache.patch`** (`ggml/src/ggml-cuda/{mmvq.cuh,mmvq.cu,ggml-cuda.cu}`):
+  - Adds a per-`ggml_backend_cuda_context` `256 KiB` `Q8_1` activation quantization cache (mutex-safe, cleanly `cudaFree`'d in `~ggml_backend_cuda_context()`, invalidated on chunk cuts, overlapping tensor writes, or graph end). Eliminates redundant `quantize_row_q8_1_cuda` launches when consecutive `MUL_MAT` ops share the exact same `src1` (DeltaNet `qkvz+ba` `30×`, QSA `wq+wk+wv` `10×`, DFlash2 `draft`/`inject` `10×` per step; `-0.43 ~ -0.59 ms/step` on `2WAY`/`3WAY`).
+- **`patches/26-sm89-mmvq-dsv4-scale-silu.patch`** (`ggml/src/ggml-cuda/{mmvq.cuh,mmvq.cu,fusion.cu}`):
+  - Adds `3B+` epilogue fusion (`Q8_0 MUL_MAT -> SCALE -> VIEW -> UNARY(SILU)`) directly inside `mul_mat_vec_q` (`B=1..8`), eliminating `80` standalone `dsv4_scale_view_silu` kernel launches per step across both GPUs and pushing production single-stream step time below `10.0 ms`.
 - **`patches/rtx4090-sm89-full.patch`**:
-  - All modified/added files combined (Patches `01`–`16`) in clean timestamp-stripped `-p1` unified diff format.
+  - All `46` modified/added files combined (Patches `01`–`26`) in clean timestamp-stripped `-p1` unified diff format.
 
 ### Scripts, Configs, Systemd Units & Tools
 
@@ -124,6 +158,7 @@ Both the individual sequential series (`01`–`16`) and the single combined `pat
 | `configs/qwen4.env.example` | `LD_LIBRARY_PATH`, `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, CUDA JIT cache, `QWEN4_DFLASH_ATTN_MIX=1`. |
 | `systemd/*.service.example` | Hardened `systemd` unit templates (`ProtectSystem=strict`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `CPUAffinity=0-7`, `tripped.json` latch guard). |
 | `tools/repack_bf16_to_q8_0.cpp` | Selective `BF16 → Q8_0` GGUF v3 repacker (160 winning tensors, `-1,200 MiB` VRAM, unlocks routed+shared MoE fusion; see `7900XTX-INFRA-PATCH` README for details). |
+| `tools/make_dflash2_head.cpp` | Standalone GGUF builder for pruned/quantized `DFlash2` draft LM heads (`--mode 147k|98k|full|custom`, `--qtype q4_0|q8_0|...`) with dynamic `output.weight` offset discovery, cosine audit, and atomic writes (used by Patches 19/21; target model stays untouched). |
 | `tools/merge_lora_inplace_v2.cpp` | In-place GGUF v3 LoRA adapter merger with OpenMP parallelism and per-tensor roundtrip SNR audit (links `libggml-base.so`). |
 
 ---
@@ -180,6 +215,16 @@ g++ -O2 -std=c++17 -pthread tools/repack_bf16_to_q8_0.cpp \
   --include '^blk\.([0-9]|[1-3][0-9])\.(attn_qkv_gate|ssm_out|attn_q|attn_output|ffn_gate_shexp|ffn_up_shexp)\.weight$'
 ln Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf Qwen4-35B-A3B-UD-Q8_K_XL-OPT-00002-of-00002.gguf
 
+# 4b. (Optional, recommended for Patches 19/21) Build pruned Q4_0 DFlash2 draft LM head (target stays lossless Q8_0 248K)
+g++ -O2 -std=c++17 -Wall -Wextra tools/make_dflash2_head.cpp \
+  -I/path/to/llama.cpp/ggml/include -L/opt/qwen4-llama/build-cuda/bin \
+  -Wl,-rpath,/opt/qwen4-llama/build-cuda/bin -lggml-base -lggml-cpu -o tools/make_dflash2_head
+./tools/make_dflash2_head \
+  --target Qwen4-35B-A3B-UD-Q8_K_XL-OPT-00001-of-00002.gguf \
+  --draft  Qwen4-35B-A3B-DFlash2-Q8_0.gguf \
+  --out    Qwen4-35B-A3B-DFlash2-Q8_0-dhead147k-q40.gguf \
+  --mode 147k --qtype q4_0
+
 # 5. (Optional) Merge a GGUF LoRA adapter in place onto a COPY of Shard 1
 g++ -O2 -std=c++17 -fopenmp tools/merge_lora_inplace_v2.cpp \
   -I/path/to/llama.cpp/ggml/include -L/opt/qwen4-llama/build-cuda/bin \
@@ -203,7 +248,7 @@ export QWEN4_DFLASH_ATTN_MIX=1
 
 taskset -c 0-7 /opt/qwen4-llama/build-cuda/bin/llama-server \
   -m /data/models/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL-OPT/Qwen4-35B-A3B-UD-Q8_K_XL-OPT-00001-of-00002.gguf \
-  -md /data/models/Qwen4-35B-A3B-GGUF/DFlash2/Qwen4-35B-A3B-DFlash2-Q8_0.gguf \
+  -md /data/models/Qwen4-35B-A3B-GGUF/DFlash2/Qwen4-35B-A3B-DFlash2-Q8_0-dhead147k-q40.gguf \
   -devd CUDA1 -ngld 99 -ctkd f16 -ctvd f16 --spec-draft-n-ubatch 1024 --spec-draft-n-max 3 \
   --spec-draft-sampling probabilistic \
   --spec-type draft-dflash2,ngram-mod --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 4 --spec-ngram-mod-n-max 7 \
@@ -255,6 +300,10 @@ If `rtx4090-thermal-guard` trips, inspect `/var/lib/rtx4090-safeguard/tripped.js
 | `-ot token_embd.weight=CPU` | **No-op** | `src/llama-model.cpp` already keeps `dev_input` (`token_embd.weight`, `515 MiB`) on CPU by default. |
 | Installing `cuDNN` | **Unused** | `libggml-cuda.so` does not link or reference `libcudnn`. |
 | `GGML_CUDA_GRAPH_OPT=1` / `GGML_CUDA_GRAPH_CHUNK_SIZE=0` | **Not enabled** | `GRAPH_OPT` conflicts with MoE routed+shared `MMVQ` fusion (requires empty `concurrent_events`) and risks raising VRAM peaks; `CHUNK_SIZE=0` only saves microseconds. |
+| 4-lane sub-warp `3C` (`dsv4_mm_bf16_hc_pre`) on `sm_89` | **Rejected** | Standalone microbenchmark looked faster (`6.39 us` vs `8.59 us`), but full-model decode regressed `+0.57 ms/step` (`3WAY_MIX -10%`) due to runtime-stride register spills, uncoalesced 64B cache-line fetches, and reduction-order drift. |
+| Dynamic adaptive `DFlash2` `n_max` (`3 ↔ 5` per request) | **Rejected** | Dynamically switching `n_tokens = 4 ↔ 6` mid-request triggers CUDA graph thrashing and lowers overall throughput vs fixed `--spec-draft-n-max 3` + independent `--spec-ngram-mod-n-max 7`. |
+| Direct RDNA3 `Q8_0 × F32` `MMVQ` port on `sm_89` | **Rejected** | Loses to `dp4a` `Q8_0 × Q8_1` on Ada Lovelace for `M >= 260`; `Q4_0` small-`M` 2-byte scalar reads also regressed and were replaced by Patch 21 (`nw=4`). |
+| Running benchmark/client tooling on P-cores `0–7` | **Avoid** | Contends with `llama-server` (`CPUAffinity=0-7`) and adds `+0.30–0.45 ms/step` host jitter; always pin benchmarks/builds/tooling to E-cores (`taskset -c 8-23`). |
 | Unbounded thinking + `16K` client output limit | **Fixed** | `104/105` `finish=length` truncations hit `16,384` (`91.4%` inside `<think>`). Pair `--reasoning-budget 30720` with client `output = 32768`. |
 
 ---

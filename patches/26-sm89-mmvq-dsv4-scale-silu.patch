@@ -1,0 +1,180 @@
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -11,6 +11,10 @@
+ void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
+     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+ 
++void ggml_cuda_mul_mat_vec_q_dsv4_scale_silu(ggml_backend_cuda_context & ctx,
++    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * scale_dst, ggml_tensor * silu_dst,
++    float scale_val, int32_t n_lo, int32_t view_offs);
++
+ void ggml_cuda_q8_1_cache_prepare(const ggml_backend_cuda_context * ctx, bool enabled);
+ void ggml_cuda_q8_1_cache_invalidate(const ggml_backend_cuda_context * ctx);
+ void ggml_cuda_q8_1_cache_check_write(const ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int beg, int end);
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -957,6 +957,17 @@
+             if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst)) {
+                 float result = tmp[j][i];
+                 if constexpr (has_fusion) {
++                    if (fusion.shared_dst != nullptr && fusion.shared_up == nullptr) {
++                        const float v = result * fusion.glu_limit;
++                        dst[j*stride_col_dst + i] = v;
++                        const int col   = row0 + i;
++                        const int n_lo  = (int)(fusion.shared_stride_col_dst & 0xffffu);
++                        const int v_off = (int)(fusion.shared_stride_col_dst >> 16);
++                        if (col >= v_off && col < v_off + n_lo) {
++                            fusion.shared_dst[j * n_lo + (col - v_off)] = ggml_cuda_op_silu_single(v);
++                        }
++                        continue;
++                    }
+                     if constexpr (type == GGML_TYPE_NVFP4) {
+                         result *= x_scales;
+                     }
+@@ -1180,7 +1191,8 @@
+         const uint32_t ids_stride, cudaStream_t stream) {
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
++                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
++                            (fusion.shared_dst != nullptr && fusion.shared_up == nullptr);
+     if constexpr (c_ncols_dst == 1 || (type == GGML_TYPE_Q8_0 && c_ncols_dst <= 8)) {
+         if (has_fusion) {
+             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+@@ -1974,9 +1986,10 @@
+     }
+ }
+ 
+-void ggml_cuda_mul_mat_vec_q(
++static void ggml_cuda_mul_mat_vec_q_impl(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+-        const ggml_cuda_mm_fusion_args_host * fusion) {
++        const ggml_cuda_mm_fusion_args_host * fusion,
++        ggml_tensor * dsv4_silu_dst, float dsv4_scale, int32_t dsv4_n_lo, int32_t dsv4_view_offs) {
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+@@ -2001,6 +2014,15 @@
+ 
+     ggml_cuda_mm_fusion_args_device fusion_local{};
+ 
++    if (dsv4_silu_dst != nullptr) {
++        GGML_ASSERT(!ids && fusion == nullptr && dst->ne[1] >= 1 && dst->ne[1] <= 8);
++        GGML_ASSERT(dsv4_n_lo >= 0 && dsv4_n_lo <= 65535 && dsv4_view_offs >= 0 && dsv4_view_offs <= 65535);
++        fusion_local.shared_up             = nullptr;
++        fusion_local.shared_dst            = (float *) dsv4_silu_dst->data;
++        fusion_local.shared_stride_col_dst = ((uint32_t)dsv4_view_offs << 16) | (uint32_t)dsv4_n_lo;
++        fusion_local.glu_limit             = dsv4_scale;
++    }
++
+     if (fusion) {
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+@@ -2254,6 +2276,19 @@
+         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+ }
+ 
++void ggml_cuda_mul_mat_vec_q(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
++        const ggml_cuda_mm_fusion_args_host * fusion) {
++    ggml_cuda_mul_mat_vec_q_impl(ctx, src0, src1, ids, dst, fusion, nullptr, 1.0f, 0, 0);
++}
++
++void ggml_cuda_mul_mat_vec_q_dsv4_scale_silu(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++        ggml_tensor * scale_dst, ggml_tensor * silu_dst,
++        float scale_val, int32_t n_lo, int32_t view_offs) {
++    ggml_cuda_mul_mat_vec_q_impl(ctx, src0, src1, nullptr, scale_dst, nullptr, silu_dst, scale_val, n_lo, view_offs);
++}
++
+ void ggml_cuda_op_mul_mat_vec_q(
+     ggml_backend_cuda_context & ctx,
+     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1174,6 +1174,47 @@
+         return false;
+     }
+ 
++    // 3B+: Q8_0 MUL_MAT -> scale -> view -> silu (Ada SM89: fuses 80x/step mHC down_inject epilogue into mmvq)
++    std::initializer_list<enum ggml_op> hc_mm_scale_view_silu_ops = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
++
++    if (is_equal(hc_mm_scale_view_silu_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 1, node_idx + 3 })) {
++        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++        const ggml_tensor * mm    = cgraph->nodes[node_idx];
++        const ggml_tensor * scale = cgraph->nodes[node_idx + 1];
++        const ggml_tensor * view  = cgraph->nodes[node_idx + 2];
++        const ggml_tensor * silu  = cgraph->nodes[node_idx + 3];
++        const ggml_tensor * src0  = mm->src[0];
++        const ggml_tensor * src1  = mm->src[1];
++        const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++                                       ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
++                                       src0->view_src;
++        if (cc == GGML_CUDA_CC_ADA_LOVELACE &&
++            !bad_padding_clear &&
++            src0->type == GGML_TYPE_Q8_0 &&
++            (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
++            ggml_get_src_scale(mm, 0) == nullptr &&
++            ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) &&
++            !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm, cc) &&
++            ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}}) &&
++            ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU &&
++            ggml_get_op_params_f32(scale, 1) == 0.0f &&
++            mm->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 &&
++            ggml_is_contiguous(mm) && ggml_is_contiguous(scale) && ggml_is_contiguous(silu) &&
++            ggml_are_same_shape(mm, scale) &&
++            mm->ne[1] >= 1 && mm->ne[1] <= 8 && mm->ne[2] == 1 && mm->ne[3] == 1 &&
++            view->ne[2] == 1 && view->ne[3] == 1 &&
++            silu->ne[0] == view->ne[0] && silu->ne[1] == view->ne[1] && silu->ne[2] == 1 && silu->ne[3] == 1 &&
++            view->nb[0] == sizeof(float) && view->nb[1] == scale->nb[1] && view->ne[1] == scale->ne[1] &&
++            (view->view_offs % sizeof(float)) == 0 &&
++            view->ne[0] >= 0 && view->ne[0] <= 65535 &&
++            (view->view_offs / sizeof(float)) <= 65535 &&
++            (int64_t)(view->view_offs / sizeof(float)) + view->ne[0] <= scale->ne[0]) {
++            int out_nodes[] = { node_idx + 1, node_idx + 3 };
++            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 2);
++        }
++        return false;
++    }
++
+     // 3B: scale -> view -> silu (qwen4exp merged lo_inject split: both scale and silu are outputs)
+     std::initializer_list<enum ggml_op> hc_scale_view_silu_ops = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+ 
+@@ -3045,6 +3086,19 @@
+         return bias_node->src[1];
+     };
+ 
++    if (node->op == GGML_OP_MUL_MAT &&
++        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
++        ggml_tensor * scale = cgraph->nodes[i + 1];
++        ggml_tensor * view  = cgraph->nodes[i + 2];
++        ggml_tensor * silu  = cgraph->nodes[i + 3];
++        ggml_cuda_mul_mat_vec_q_dsv4_scale_silu(
++            *cuda_ctx, node->src[0], node->src[1], scale, silu,
++            ggml_get_op_params_f32(scale, 0),
++            (int32_t) view->ne[0],
++            (int32_t) (view->view_offs / sizeof(float)));
++        return 3;
++    }
++
+     // gate + glu + up, with optional bias on both lanes.
+     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
+         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
+@@ -3451,6 +3505,17 @@
+             cgraph->nodes[i + 3]->op == GGML_OP_ADD) {
+             add_alloc_deps(i, i + 3);
+         }
++        // 3B+: Q8_0 MUL_MAT -> SCALE -> VIEW -> SILU (both scale and silu are outputs)
++        if (i + 3 < cgraph->n_nodes &&
++            cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
++            cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
++            cgraph->nodes[i + 2]->op == GGML_OP_VIEW &&
++            cgraph->nodes[i + 3]->op == GGML_OP_UNARY &&
++            ggml_get_unary_op(cgraph->nodes[i + 3]) == GGML_UNARY_OP_SILU) {
++            add_alloc_deps(i, i + 1);
++            add_alloc_deps(i, i + 3);
++            params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], cgraph->nodes[i + 3]);
++        }
+         // 3I: SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL
+         if (i + 4 < cgraph->n_nodes &&
+             cgraph->nodes[i]->op == GGML_OP_UNARY &&

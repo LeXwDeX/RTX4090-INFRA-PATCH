@@ -1,0 +1,17 @@
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -684,8 +684,13 @@
+ static void top_k_radix_cuda(
+         ggml_cuda_pool & pool,
+         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+-#ifdef GGML_USE_HIP
++#if defined(GGML_USE_HIP)
+     if (ncols >= 2048 && k >= 1 && k <= ncols) {
++        top_k_fast11_cuda(pool, src, dst, ncols, nrows, k, stream);
++        return;
++    }
++#elif !defined(GGML_USE_MUSA)
++    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_ADA_LOVELACE && ncols >= 2048 && k >= 1 && k <= ncols) {
+         top_k_fast11_cuda(pool, src, dst, ncols, nrows, k, stream);
+         return;
+     }

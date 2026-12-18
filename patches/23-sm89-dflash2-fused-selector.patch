@@ -1,0 +1,400 @@
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -435,6 +435,7 @@
+ 
+         GGML_OP_SIGMOID_BACK,
+         GGML_OP_DFLASH2_CONV,
++        GGML_OP_DFLASH2_SELECTOR,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -2580,6 +2581,22 @@
+             int32_t               group_size,
+             int32_t               side);
+ 
++    GGML_API struct ggml_tensor * ggml_dflash2_selector(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * prev_w,
++            struct ggml_tensor  * next_w,
++            struct ggml_tensor  * candidates,
++            struct ggml_tensor  * unary,
++            struct ggml_tensor  * gate,
++            struct ggml_tensor  * tokens,
++            int64_t               n_embd,
++            int32_t               block_size,
++            int32_t               tokens_per_block,
++            int32_t               scored_per_block,
++            int32_t               n_blocks,
++            int32_t               pos_offset,
++            float                 softcap);
++
+     GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * x,
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1119,9 +1119,10 @@
+ 
+     "SIGMOID_BACK",
+     "DFLASH2_CONV",
++    "DFLASH2_SELECTOR",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1237,9 +1238,10 @@
+ 
+     "sigmoid_back(x)",
+     "dflash2_conv(x)",
++    "dflash2_selector(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -6820,6 +6822,52 @@
+     ggml_set_op_params(result, params, sizeof(params));
+     return result;
+ }
++
++// ggml_dflash2_selector
++struct ggml_tensor * ggml_dflash2_selector(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * prev_w,
++        struct ggml_tensor  * next_w,
++        struct ggml_tensor  * candidates,
++        struct ggml_tensor  * unary,
++        struct ggml_tensor  * gate,
++        struct ggml_tensor  * tokens,
++        int64_t               n_embd,
++        int32_t               block_size,
++        int32_t               tokens_per_block,
++        int32_t               scored_per_block,
++        int32_t               n_blocks,
++        int32_t               pos_offset,
++        float                 softcap) {
++    GGML_ASSERT(prev_w->type == GGML_TYPE_Q8_0 && next_w->type == GGML_TYPE_Q8_0);
++    GGML_ASSERT(candidates->type == GGML_TYPE_I32 && unary->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && tokens->type == GGML_TYPE_I32);
++    GGML_ASSERT(ggml_is_contiguous(prev_w) && ggml_is_contiguous(next_w));
++    GGML_ASSERT(ggml_is_contiguous(candidates) && ggml_is_contiguous(unary) && ggml_is_contiguous(gate) && ggml_is_contiguous(tokens));
++    GGML_ASSERT(prev_w->ne[0] == next_w->ne[0] && prev_w->ne[0] == gate->ne[0]);
++    GGML_ASSERT(prev_w->ne[1] == next_w->ne[1]);
++    GGML_ASSERT(candidates->ne[0] == unary->ne[0] && candidates->ne[1] == unary->ne[1] && candidates->ne[1] == gate->ne[1]);
++    GGML_ASSERT(block_size > 0 && n_blocks > 0 && scored_per_block > 0 && (pos_offset == 0 || pos_offset == 1));
++    GGML_ASSERT(n_embd >= candidates->ne[0] + candidates->ne[0] * candidates->ne[0]);
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, (int64_t)block_size * n_blocks);
++    result->op     = GGML_OP_DFLASH2_SELECTOR;
++    result->src[0] = prev_w;
++    result->src[1] = next_w;
++    result->src[2] = candidates;
++    result->src[3] = unary;
++    result->src[4] = gate;
++    result->src[5] = tokens;
++
++    int32_t params[6];
++    params[0] = block_size;
++    params[1] = tokens_per_block;
++    params[2] = scored_per_block;
++    params[3] = n_blocks;
++    params[4] = pos_offset;
++    memcpy(&params[5], &softcap, sizeof(float));
++    ggml_set_op_params(result, params, sizeof(params));
++    return result;
++}
+ 
+ // ggml_dsv4_hc_post
+ 
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2286,6 +2286,72 @@
+                     }
+                 }
+             } break;
++        case GGML_OP_DFLASH2_SELECTOR:
++            {
++                if (params->ith == 0) {
++                    const struct ggml_tensor * prev_w = tensor->src[0];
++                    const struct ggml_tensor * next_w = tensor->src[1];
++                    const struct ggml_tensor * cands  = tensor->src[2];
++                    const struct ggml_tensor * unary  = tensor->src[3];
++                    const struct ggml_tensor * gate   = tensor->src[4];
++                    const struct ggml_tensor * toks   = tensor->src[5];
++                    const int32_t block_size       = ggml_get_op_params_i32(tensor, 0);
++                    const int32_t tokens_per_block = ggml_get_op_params_i32(tensor, 1);
++                    const int32_t scored_per_block = ggml_get_op_params_i32(tensor, 2);
++                    const int32_t n_blocks         = ggml_get_op_params_i32(tensor, 3);
++                    const int32_t pos_offset       = ggml_get_op_params_i32(tensor, 4);
++                    const float   softcap          = ggml_get_op_params_f32(tensor, 5);
++                    const int64_t rank    = prev_w->ne[0];
++                    const int64_t n_vocab = prev_w->ne[1];
++                    const int64_t top_k   = cands->ne[0];
++                    const int64_t n_embd  = tensor->ne[0];
++                    const size_t  row_nb  = prev_w->nb[1];
++                    const ggml_to_float_t to_f32 = ggml_get_type_traits(prev_w->type)->to_float;
++                    const int32_t * cd = (const int32_t *) cands->data;
++                    const float   * ud = (const float   *) unary->data;
++                    const float   * gd = (const float   *) gate->data;
++                    const int32_t * td = (const int32_t *) toks->data;
++                    float * od         = (float *) tensor->data;
++                    float pbuf[512], nbuf[512];
++                    GGML_ASSERT(rank <= 512);
++                    for (int32_t b = 0; b < n_blocks; ++b) {
++                        memset(od + (size_t)(b * block_size) * n_embd, 0, sizeof(float) * n_embd);
++                        for (int32_t pos = 1; pos < block_size; ++pos) {
++                            float * out = od + (size_t)(b * block_size + pos) * n_embd;
++                            const int32_t idx = pos - pos_offset;
++                            const int32_t * crow = cd + (size_t)(b * scored_per_block + idx) * top_k;
++                            const float   * urow = ud + (size_t)(b * scored_per_block + idx) * top_k;
++                            const float   * grow = gd + (size_t)(b * scored_per_block + idx) * rank;
++                            for (int64_t s = 0; s < top_k; ++s) out[s] = (float)crow[s];
++                            const int64_t n_pred = (pos == 1) ? 1 : top_k;
++                            for (int64_t r = 0; r < n_pred; ++r) {
++                                int32_t pid = (pos == 1)
++                                    ? td[(size_t)b * tokens_per_block]
++                                    : cd[(size_t)(b * scored_per_block + (idx - 1)) * top_k + r];
++                                if (pid < 0 || pid >= n_vocab) pid = 0;
++                                to_f32((const char *)prev_w->data + (size_t)pid * row_nb, pbuf, rank);
++                                for (int64_t k = 0; k < rank; ++k) pbuf[k] *= grow[k];
++                                for (int64_t s = 0; s < top_k; ++s) {
++                                    int32_t sid = crow[s];
++                                    if (sid < 0 || sid >= n_vocab) sid = 0;
++                                    to_f32((const char *)next_w->data + (size_t)sid * row_nb, nbuf, rank);
++                                    float acc = 0.0f;
++                                    for (int64_t k = 0; k < rank; ++k) acc += pbuf[k] * nbuf[k];
++                                    float sc = acc + urow[s];
++                                    if (softcap > 0.0f) sc = softcap * tanhf(sc / softcap);
++                                    if (pos == 1) {
++                                        for (int64_t rr = 0; rr < top_k; ++rr) out[top_k + rr * top_k + s] = sc;
++                                    } else {
++                                        out[top_k + r * top_k + s] = sc;
++                                    }
++                                }
++                            }
++                            const int64_t used = top_k + top_k * top_k;
++                            if (n_embd > used) memset(out + used, 0, sizeof(float) * (n_embd - used));
++                        }
++                    }
++                }
++            } break;
+         case GGML_OP_TOP_K_MASK:
+             {
+                 ggml_compute_forward_top_k_mask(params, tensor);
+@@ -2473,6 +2539,7 @@
+         case GGML_OP_DSV4_HC_PRE:
+         case GGML_OP_DSV4_HC_POST:
+         case GGML_OP_DFLASH2_CONV:
++        case GGML_OP_DFLASH2_SELECTOR:
+         case GGML_OP_TOP_K_MASK:
+             {
+                 n_tasks = n_threads;
+@@ -3207,6 +3274,7 @@
+                         cur = ggml_type_size(node->type)*(n_tasks + node->src[0]->ne[0]*n_tasks);
+                     } break;
+                 case GGML_OP_DFLASH2_CONV: break;
++                case GGML_OP_DFLASH2_SELECTOR: break;
+                 case GGML_OP_GATED_DELTA_NET:
+                     {
+                         const int64_t S_v  = node->src[2]->ne[0];
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2638,6 +2638,127 @@
+         H4, n_tok, ng, group_size, block_size, side);
+ }
+ 
++static __global__ void dflash2_selector_q8_0_kernel(
++        const block_q8_0 * __restrict__ prev_w,
++        const block_q8_0 * __restrict__ next_w,
++        const int32_t    * __restrict__ cands,
++        const float      * __restrict__ unary,
++        const float      * __restrict__ gate,
++        const int32_t    * __restrict__ tokens,
++        float            * __restrict__ packed,
++        int n_q8_blks, int n_vocab, int top_k, int n_embd,
++        int block_size, int tokens_per_block, int scored_per_block, int pos_offset, float softcap) {
++    const int r    = blockIdx.x;
++    const int pos  = blockIdx.y;
++    const int b    = blockIdx.z;
++    const int lane = threadIdx.x;
++    const int wid  = threadIdx.y;
++    const int tid  = wid * 32 + lane;
++
++    float * out_row = packed + ((size_t)b * block_size + pos) * n_embd;
++    if (pos == 0) {
++        const int stride = top_k * 128;
++        for (int i = r * 128 + tid; i < n_embd; i += stride) {
++            out_row[i] = 0.0f;
++        }
++        return;
++    }
++    if (pos == 1 && r > 0) {
++        return;
++    }
++
++    const int idx  = pos - pos_offset;
++    const int rank = n_q8_blks * 32;
++    int32_t pid = (pos == 1)
++        ? tokens[(size_t)b * tokens_per_block]
++        : cands[((size_t)b * scored_per_block + (idx - 1)) * top_k + r];
++    if (pid < 0 || pid >= n_vocab) {
++        pid = 0;
++    }
++
++    const block_q8_0 * pr = prev_w + (size_t)pid * n_q8_blks;
++    const float      * gr = gate   + ((size_t)b * scored_per_block + idx) * rank;
++    float cond[16];
++    for (int k = 0; k < n_q8_blks; ++k) {
++        const float d = __half2float(*reinterpret_cast<const half *>(&pr[k].d));
++        cond[k] = d * (float)pr[k].qs[lane] * gr[k * 32 + lane];
++    }
++
++    const int32_t * crow = cands + ((size_t)b * scored_per_block + idx) * top_k;
++    const float   * urow = unary + ((size_t)b * scored_per_block + idx) * top_k;
++
++    for (int s = wid; s < top_k; s += 4) {
++        int32_t sid = crow[s];
++        if (sid < 0 || sid >= n_vocab) {
++            sid = 0;
++        }
++        const block_q8_0 * nr = next_w + (size_t)sid * n_q8_blks;
++        float acc = 0.0f;
++        for (int k = 0; k < n_q8_blks; ++k) {
++            const float d = __half2float(*reinterpret_cast<const half *>(&nr[k].d));
++            acc = fmaf(cond[k], d * (float)nr[k].qs[lane], acc);
++        }
++        float sc = warp_reduce_sum<32>(acc);
++        if (lane == 0) {
++            sc += urow[s];
++            if (softcap > 0.0f) {
++                sc = softcap * tanhf(sc / softcap);
++            }
++            if (pos == 1) {
++                for (int rr = 0; rr < top_k; ++rr) {
++                    out_row[top_k + rr * top_k + s] = sc;
++                }
++            } else {
++                out_row[top_k + r * top_k + s] = sc;
++            }
++        }
++    }
++
++    if (r == 0) {
++        for (int i = tid; i < top_k; i += 128) {
++            out_row[i] = (float)crow[i];
++        }
++        const int row_used = top_k + top_k * top_k;
++        for (int i = row_used + tid; i < n_embd; i += 128) {
++            out_row[i] = 0.0f;
++        }
++    }
++}
++
++static void ggml_cuda_op_dflash2_selector(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * prev_w = dst->src[0];
++    const ggml_tensor * next_w = dst->src[1];
++    const ggml_tensor * cands  = dst->src[2];
++    const ggml_tensor * unary  = dst->src[3];
++    const ggml_tensor * gate   = dst->src[4];
++    const ggml_tensor * tokens = dst->src[5];
++
++    const int32_t block_size       = ggml_get_op_params_i32(dst, 0);
++    const int32_t tokens_per_block = ggml_get_op_params_i32(dst, 1);
++    const int32_t scored_per_block = ggml_get_op_params_i32(dst, 2);
++    const int32_t n_blocks         = ggml_get_op_params_i32(dst, 3);
++    const int32_t pos_offset       = ggml_get_op_params_i32(dst, 4);
++    const float   softcap          = ggml_get_op_params_f32(dst, 5);
++
++    const int n_q8_blks = (int)(prev_w->ne[0] / QK8_0);
++    const int n_vocab   = (int)prev_w->ne[1];
++    const int top_k     = (int)cands->ne[0];
++    const int n_embd    = (int)dst->ne[0];
++
++    const dim3 grid(top_k, block_size, n_blocks);
++    const dim3 block(32, 4, 1);
++    dflash2_selector_q8_0_kernel<<<grid, block, 0, ctx.stream()>>>(
++        (const block_q8_0 *)prev_w->data,
++        (const block_q8_0 *)next_w->data,
++        (const int32_t *)cands->data,
++        (const float *)unary->data,
++        (const float *)gate->data,
++        (const int32_t *)tokens->data,
++        (float *)dst->data,
++        n_q8_blks, n_vocab, top_k, n_embd,
++        block_size, tokens_per_block, scored_per_block, pos_offset, softcap);
++}
++
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+     switch (dst->op) {
+         case GGML_OP_ARGMAX:
+@@ -2973,6 +3094,9 @@
+         case GGML_OP_DFLASH2_CONV:
+             ggml_cuda_op_dflash2_conv(ctx, dst);
+             break;
++        case GGML_OP_DFLASH2_SELECTOR:
++            ggml_cuda_op_dflash2_selector(ctx, dst);
++            break;
+         case GGML_OP_RWKV_WKV7:
+             ggml_cuda_op_rwkv_wkv7(ctx, dst);
+             break;
+@@ -4738,6 +4862,17 @@
+                 (op->src[0]->ne[0] % 4 == 0) && (gs % 4 == 0) &&
+                 (((uintptr_t)op->src[0]->data | (uintptr_t)op->src[2]->data) & 15) == 0;
+         }
++        case GGML_OP_DFLASH2_SELECTOR: {
++            const int64_t rank = op->src[0]->ne[0];
++            return op->type == GGML_TYPE_F32 &&
++                op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_Q8_0 &&
++                op->src[2]->type == GGML_TYPE_I32  && op->src[3]->type == GGML_TYPE_F32 &&
++                op->src[4]->type == GGML_TYPE_F32  && op->src[5]->type == GGML_TYPE_I32 &&
++                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
++                ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op->src[3]) &&
++                ggml_is_contiguous(op->src[4]) && ggml_is_contiguous(op->src[5]) &&
++                (rank % QK8_0 == 0) && (rank <= 512) && (op->src[2]->ne[0] >= 1);
++        }
+         case GGML_OP_DSV4_HC_POST:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -167,6 +167,36 @@
+     }
+     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, selector_embd);
+ 
++    if (model.dflash_selector_prev->type == GGML_TYPE_Q8_0 &&
++        model.dflash_selector_next->type == GGML_TYPE_Q8_0 &&
++        ggml_is_contiguous(model.dflash_selector_prev) &&
++        ggml_is_contiguous(model.dflash_selector_next) &&
++        ggml_is_contiguous(candidates) && ggml_is_contiguous(unary) &&
++        ggml_is_contiguous(gate) && ggml_is_contiguous(tokens) &&
++        (rank % 32 == 0) && (rank <= 512) && (top_k >= 1)) {
++        const float softcap = (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f)
++            ? hparams.f_final_logit_softcapping : 0.0f;
++        ggml_tensor * packed = ggml_dflash2_selector(
++                ctx0,
++                model.dflash_selector_prev,
++                model.dflash_selector_next,
++                candidates,
++                unary,
++                gate,
++                tokens,
++                n_embd,
++                (int32_t)block_size,
++                (int32_t)tokens_per_block,
++                (int32_t)scored_per_block,
++                (int32_t)n_blocks,
++                (int32_t)pos_offset,
++                softcap);
++        g.cb(packed, "dflash2_lattice", -1);
++        res->t_h_nextn = packed;
++        ggml_build_forward_expand(g.gf, packed);
++        return;
++    }
++
+     // Everything below indexes [.., scored_per_block, n_blocks]: when pos_offset==1,
+     // index 0 corresponds to original block position 1 (anchor row 0 was skipped).
+     ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, scored_per_block, n_blocks);

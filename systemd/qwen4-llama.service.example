@@ -1,6 +1,6 @@
 # Copy to /etc/systemd/system/qwen4-llama.service and adjust User/Group, paths, and CPUAffinity.
 [Unit]
-Description=Qwen4-35B-A3B UD-Q8_K_XL-OPT Dual RTX 4090 CUDA SM89 Serial Layer-Split (200K x3 + Engram RAM + DFlash2 n_max=3 + ngram-mod 7 + P15/15b + P16 HiCache 64G + OC 0)
+Description=Qwen4-35B-A3B UD-Q8_K_XL-OPT Dual RTX 4090 CUDA SM89 Serial Layer-Split (200K x3 + Engram RAM + DFlash2 n_max=3 + ngram-mod 7 + P15–26 + OC 0)
 After=network-online.target rtx4090-host-tune.service rtx4090-thermal-guard.service
 Wants=network-online.target rtx4090-thermal-guard.service
 ConditionPathExists=!/var/lib/rtx4090-safeguard/tripped.json
@@ -16,9 +16,12 @@ SupplementaryGroups=render video
 EnvironmentFile=/etc/qwen4/qwen4.env
 # Pin to P-cores only; keep E-cores free for builds and background tasks.
 CPUAffinity=0-7
+# Optional: point -md at a pruned Q4_0 draft head built with tools/make_dflash2_head.cpp
+# (e.g. Qwen4-35B-A3B-DFlash2-Q8_0-dhead147k-q40.gguf) to unlock Patch 19/21 (~-0.7 ms/step,
+# target output.weight stays lossless Q8_0 248K).
 ExecStart=/opt/qwen4-llama/build-cuda/bin/llama-server \
   -m /data/models/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL-OPT/Qwen4-35B-A3B-UD-Q8_K_XL-OPT-00001-of-00002.gguf \
-  -md /data/models/Qwen4-35B-A3B-GGUF/DFlash2/Qwen4-35B-A3B-DFlash2-Q8_0.gguf \
+  -md /data/models/Qwen4-35B-A3B-GGUF/DFlash2/Qwen4-35B-A3B-DFlash2-Q8_0-dhead147k-q40.gguf \
   -devd CUDA1 -ngld 99 -ctkd f16 -ctvd f16 --spec-draft-n-ubatch 1024 --spec-draft-n-max 3 \
   --spec-draft-sampling probabilistic \
   --spec-type draft-dflash2,ngram-mod --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 4 --spec-ngram-mod-n-max 7 \
