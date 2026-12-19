@@ -32,7 +32,7 @@ static void usage(const char * prog) {
         "  --target <path>        Target GGUF containing output.weight (read-only)\n"
         "  --draft  <path>        Base DFlash2 draft GGUF without output.weight (read-only)\n"
         "  --out    <path>        Output DFlash2 GGUF path (written atomically via .tmp)\n"
-        "  --mode   <name>        Vocab mode: 147k (default) | 98k | full | custom\n"
+        "  --mode   <name>        Vocab mode: 148k (default, full ZH+EN+Code) | 147k | 98k | full | custom\n"
         "  --qtype  <type>        Draft head type: q4_0 (default) | q8_0 | q4_k | q3_k | q5_0 | q6_k\n"
         "  --head-count <N>       Keep leading tokens [0, N) when --mode custom\n"
         "  --special-start <N>    Keep trailing special tokens [N, n_vocab) when --mode custom (default: n_vocab)\n"
@@ -58,7 +58,7 @@ int main(int argc, char ** argv) {
     std::string target_path;
     std::string draft_path;
     std::string out_path;
-    std::string mode  = "147k";
+    std::string mode  = "148k";
     std::string qname = "q4_0";
     int64_t custom_head = -1;
     int64_t custom_special_start = -1;
@@ -132,8 +132,8 @@ int main(int argc, char ** argv) {
     if (mode == "full") {
         keep.resize((size_t)n_vocab);
         for (int64_t i = 0; i < n_vocab; ++i) keep[(size_t)i] = (int32_t)i;
-    } else if (mode == "147k" || mode == "98k") {
-        const int64_t lead = (mode == "147k") ? 147456 : 98304;
+    } else if (mode == "148k" || mode == "147k" || mode == "98k") {
+        const int64_t lead = (mode == "148k") ? 148480 : ((mode == "147k") ? 147456 : 98304);
         if (lead >= n_vocab) die("mode '" + mode + "' exceeds target n_vocab");
         // For Qwen4 248,320 vocab, 248044..248319 holds all 276 special/control tokens.
         const int64_t tail_start = (custom_special_start >= 0)

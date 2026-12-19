@@ -15,7 +15,7 @@ f4efea437760681e1d14dcf0cdd0924e196539fc0d321bb9b773b51dc62ec79c  patches/13-cud
 0a12aa1108755bb48d905848497cc3b0617e606edc4b253a72883b51f03ff155  patches/14b-kv-unified-antistarve.patch
 39581ab6f0aeea82b0d3bf46dac172cf0252cdd4e0e814de74e0a816873ac880  patches/15-dynamic-backend-sampling.patch
 3377ceeea870da8b8a9c1698dc10359b61a9d649f1d645e2e747c9062b636b7c  patches/15b-qwen4-lazy-tool-grammar.patch
-8e02575dd547d169beec2249b431eb7450a16b62957226dab2c6efb6e775b6a6  patches/16-hicache-l3-nvme.patch
+41b0c9997f61131c72f4bec1126216a5385b64675a8a7c7b7b15ee2abcaead68  patches/16-hicache-l3-nvme.patch
 b285851f6609e6412b0f492578478e68614054bf2fa8c08c4a8a062e1fbe0e06  patches/17-sm89-bf16-f32-mmvf-3c.patch
 90d9c367f18343c5fa7f53d5c078466f4354d57d4becef372c728a9e8524e199  patches/18-sm89-q8-mmvq-rpb1-nw8.patch
 fc1c6f2966224bf3f2d2f5ac5ac01158ea25c2f2ddff550a9ff0a84e442361da  patches/19-dflash2-d2t-prescatter.patch
@@ -26,4 +26,4 @@ d9c1d89c17bbcde6293fb83bb6a26bc8d344d940563355d9ab9c45894ff88c13  patches/22-dfl
 db0c7a3f2fef5c07b94fe1a966b83d16fec0b9c7e981a0c1782d94d187d113f5  patches/24-sm89-mmvq-mmvf-glu-b8.patch
 3ac6cb611d65a3cf21694f777ec3e810c388ac88da7c20523b8b2acb4d67ae61  patches/25-sm89-q81-quant-cache.patch
 4ef96a775be73156bfd3406c5720e087b83d5381ffd7897cfac9a1115504c6be  patches/26-sm89-mmvq-dsv4-scale-silu.patch
-3f179676806a977732a8f8b3edf11d35315dc5b9020d2f27311faf84dbbcb7c6  patches/rtx4090-sm89-full.patch
+99df4b52b6be010cb896f08dbf8022ebb06d40939805db412bbeda3a2673822b  patches/rtx4090-sm89-full.patch
