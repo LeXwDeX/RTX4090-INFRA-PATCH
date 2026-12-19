@@ -40,7 +40,7 @@
          int64_t       pos_offset) {
      ggml_context * ctx0 = g.ctx0;
      auto         & res  = g.res;
-@@ -140,17 +141,24 @@
+@@ -140,17 +141,23 @@
  
      const int64_t tokens_per_block = n_tokens / n_blocks;
      const int64_t block_size       = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
@@ -58,8 +58,7 @@
 +    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, draft_logits, 1, draft_logits->ne[0], n_scored_tokens);
      ggml_tensor * unary       = ggml_reshape_2d(ctx0,
              ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_scored_tokens);
-+    if (model.d2t && draft_logits->ne[0] == model.d2t->ne[0]) {
-+        GGML_ASSERT(model.d2t->type == GGML_TYPE_I32);
++    if (model.d2t && model.d2t->type == GGML_TYPE_I32 && draft_logits->ne[0] == model.d2t->ne[0]) {
 +        ggml_tensor * d2t_rows = ggml_reshape_2d(ctx0, model.d2t, 1, model.d2t->ne[0]);
 +        candidates = ggml_reshape_2d(ctx0,
 +                ggml_get_rows(ctx0, d2t_rows, ggml_reshape_1d(ctx0, candidates, top_k * n_scored_tokens)),
@@ -68,7 +67,7 @@
      ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, selector_embd);
  
      // Everything below indexes [.., scored_per_block, n_blocks]: when pos_offset==1,
-@@ -257,7 +265,7 @@
+@@ -257,7 +264,9 @@
          pos_offset = 1;
      }
  
@@ -76,7 +75,9 @@
 -
 -    build_dflash2_selector(*this, model, inp_tokens, cur_sel, pos_offset);
 -}
-+    ggml_tensor * draft_logits = build_logits(cur_sel, /*scatter_d2t=*/false);
++    // Fast top-k-before-d2t mapping uses GPU get_rows on I32 d2t; upstream I64 d2t uses scatter_d2t=true.
++    const bool fast_d2t = model.d2t != nullptr && model.d2t->type == GGML_TYPE_I32;
++    ggml_tensor * draft_logits = build_logits(cur_sel, /*scatter_d2t=*/!fast_d2t);
 +
 +    build_dflash2_selector(*this, model, inp_tokens, cur_sel, draft_logits, pos_offset);
 +}

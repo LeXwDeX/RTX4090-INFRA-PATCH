@@ -361,7 +361,7 @@
                  op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
 --- a/src/models/dflash2.cpp
 +++ b/src/models/dflash2.cpp
-@@ -167,6 +167,36 @@
+@@ -166,6 +166,36 @@
      }
      ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, selector_embd);
  

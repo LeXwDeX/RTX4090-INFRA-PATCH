@@ -7201,7 +7201,7 @@
      ggml_context * ctx0 = g.ctx0;
      auto         & res  = g.res;
  
-@@ -129,36 +141,78 @@
+@@ -129,36 +141,77 @@
      const int64_t rank     = hparams.dflash_selector_rank;
      const int64_t n_blocks = g.ubatch.n_seqs_unq;
      GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
@@ -7229,8 +7229,7 @@
 -            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
 -    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 +            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_scored_tokens);
-+    if (model.d2t && draft_logits->ne[0] == model.d2t->ne[0]) {
-+        GGML_ASSERT(model.d2t->type == GGML_TYPE_I32);
++    if (model.d2t && model.d2t->type == GGML_TYPE_I32 && draft_logits->ne[0] == model.d2t->ne[0]) {
 +        ggml_tensor * d2t_rows = ggml_reshape_2d(ctx0, model.d2t, 1, model.d2t->ne[0]);
 +        candidates = ggml_reshape_2d(ctx0,
 +                ggml_get_rows(ctx0, d2t_rows, ggml_reshape_1d(ctx0, candidates, top_k * n_scored_tokens)),
@@ -7295,7 +7294,7 @@
  
          const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
  
-@@ -199,9 +253,10 @@
+@@ -199,9 +252,10 @@
          packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
      }
      if (block_size > 2) {
@@ -7307,7 +7306,7 @@
                  top_k * (block_size - 2) * n_blocks);
          packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
      }
-@@ -222,7 +277,31 @@
+@@ -222,7 +276,33 @@
      ggml_tensor * inp_tokens = build_inp_tokens();
      ggml_tensor * cur        = build_layers(inp_tokens);
  
@@ -7336,7 +7335,9 @@
 +        pos_offset = 1;
 +    }
 +
-+    ggml_tensor * draft_logits = build_logits(cur_sel, /*scatter_d2t=*/false);
++    // Fast top-k-before-d2t mapping uses GPU get_rows on I32 d2t; upstream I64 d2t uses scatter_d2t=true.
++    const bool fast_d2t = model.d2t != nullptr && model.d2t->type == GGML_TYPE_I32;
++    ggml_tensor * draft_logits = build_logits(cur_sel, /*scatter_d2t=*/!fast_d2t);
  
 -    build_dflash2_selector(*this, model, inp_tokens);
 +    build_dflash2_selector(*this, model, inp_tokens, cur_sel, draft_logits, pos_offset);
@@ -7744,6 +7745,17 @@
  #include "server-stream.h"
  
  #include "build-info.h"
+@@ -385,8 +387,8 @@
+         return true;
+     }
+ 
+-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
++    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, size_t max_disk_tokens = SIZE_MAX) {
++        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, max_disk_tokens);
+         if (!res) {
+             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+         }
 @@ -1169,6 +1171,18 @@
      int64_t t_last_load_progress_ms = 0;
  
@@ -7763,7 +7775,7 @@
          spec.reset();
          spec_init.reset();
  
-@@ -1645,6 +1659,46 @@
+@@ -1645,6 +1659,48 @@
              SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
  
              prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
@@ -7802,6 +7814,8 @@
 +                dcfg.has_mtmd               = (mctx != nullptr);
 +                dcfg.is_recurrent_or_hybrid = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
 +                dcfg.n_swa_reuse            = n_swa_reuse;
++                dcfg.kv_unified             = params_base.kv_unified;
++                dcfg.n_ctx_total            = static_cast<size_t>(llama_n_ctx(ctx_tgt));
 +                server_prompt_cache_disk::compute_fingerprint(fp_spec, dcfg.fingerprint_hi, dcfg.fingerprint_lo);
 +                if (!prompt_cache->init_disk_cache(dcfg)) {
 +                    SRV_WRN("%s", "L3 disk cache initialization failed; continuing with L2 RAM cache only\n");
@@ -7810,7 +7824,39 @@
          } else {
              SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
          }
-@@ -2072,11 +2126,14 @@
+@@ -1873,7 +1929,21 @@
+ 
+         const auto lora = get_task_lora(task);
+ 
+-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++        // Under --kv-unified, skip oversized L3 entries whose full restored state exceeds
++        // remaining KV capacity after accounting for other currently active slots.
++        size_t max_disk_tokens = SIZE_MAX;
++        if (params_base.kv_unified) {
++            const size_t n_ctx_total = static_cast<size_t>(llama_n_ctx(ctx_tgt));
++            size_t active_kv = 0;
++            for (const auto & s : slots) {
++                if (s.is_processing() && s.id != slot.id) {
++                    active_kv += static_cast<size_t>(s.prompt.n_tokens());
++                }
++            }
++            max_disk_tokens = (n_ctx_total > active_kv) ? (n_ctx_total - active_kv) : 0;
++        }
++
++        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, max_disk_tokens)) {
+             slot.prompt_clear();
+ 
+             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+@@ -1883,7 +1953,7 @@
+ 
+                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+ 
+-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
++                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, max_disk_tokens)) {
+                     slot.prompt_clear();
+                 }
+             }
+@@ -2072,11 +2142,14 @@
              // TODO: check verify if this actually works with TTS
              use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
  
@@ -7828,7 +7874,7 @@
              }
  
              SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
-@@ -3063,6 +3120,125 @@
+@@ -3063,6 +3136,125 @@
                          }
                      }
  
@@ -7954,7 +8000,7 @@
                      // the task is not deferred past this point
                      if (plan.update_cache && prompt_cache) {
                          update_prompt_cache(*slot, task);
-@@ -4665,8 +4841,36 @@
+@@ -4665,8 +4857,36 @@
              has_output |= batch.tokens[i].output;
          }
  
@@ -7991,7 +8037,7 @@
          int ret = 0;
          queue_tasks.yield_to_queue([&]() {
              ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-@@ -4674,6 +4878,9 @@
+@@ -4674,6 +4894,9 @@
                  llama_synchronize(ctx_tgt);
              }
          });
@@ -8003,7 +8049,7 @@
              {
 --- /dev/null
 +++ b/tools/server/server-prompt-cache-disk.cpp
-@@ -0,0 +1,1783 @@
+@@ -0,0 +1,1821 @@
 +#include "server-prompt-cache-disk.h"
 +#include "server-slot-sched.h"
 +
@@ -8379,6 +8425,47 @@
 +
 +bool ranges_overlap(uint64_t a0, uint64_t alen, uint64_t b0, uint64_t blen) {
 +    return (a0 < b0 + blen) && (b0 < a0 + alen);
++}
++
++template <typename ForEachCkpt>
++int compute_eff_lcp_impl(
++        size_t n_entry,
++        size_t n_new,
++        int lcp_cur,
++        bool is_recurrent_or_hybrid,
++        int32_t n_swa_reuse,
++        const ForEachCkpt & for_each_ckpt) {
++    if (lcp_cur <= 0 || n_entry == 0) {
++        return 0;
++    }
++    const bool    has_new       = static_cast<size_t>(lcp_cur) < n_new;
++    const int32_t pos_next      = lcp_cur;
++    const int32_t pos_eval      = pos_next - (has_new ? 0 : 1);
++    const int32_t pos_min_thold = std::max<int32_t>(0, n_swa_reuse > 0 ? pos_eval - n_swa_reuse + 2 : pos_eval);
++
++    int32_t live_pos_min = 0;
++    if (is_recurrent_or_hybrid) {
++        live_pos_min = static_cast<int32_t>(n_entry) - 1;
++    } else if (n_swa_reuse > 0) {
++        live_pos_min = std::max<int32_t>(0, static_cast<int32_t>(n_entry) - n_swa_reuse);
++    }
++    if (live_pos_min < pos_min_thold) {
++        return lcp_cur;
++    }
++
++    // Match server_prompt::get_reuse() checkpoint selection semantics so L3 never
++    // pays ~500 ms NVMe+GPU restore for a prefix that has no usable checkpoint.
++    int eff = 0;
++    for_each_ckpt([&](int64_t ck_ntok, int32_t ck_pmin, int32_t ck_pmax) {
++        if (ck_pmax <= pos_next && (ck_pmin < pos_min_thold || ck_pmin == 0)) {
++            const int32_t p    = std::min<int32_t>(pos_next, std::max<int32_t>(ck_pmin + 1, ck_pmax));
++            const int     cand = static_cast<int>(std::min<int64_t>(p, ck_ntok));
++            if (cand > eff) {
++                eff = cand;
++            }
++        }
++    });
++    return eff;
 +}
 +
 +bool is_candidate_better(float f_keep_cur, float f_sim_cur, float f_keep_best, float f_sim_best) {
@@ -8830,16 +8917,44 @@
 +    return true;
 +}
 +
++int server_prompt_cache_disk::compute_effective_lcp(
++        const server_prompt & prompt,
++        const server_tokens & tokens_new,
++        int raw_lcp) const {
++    if (raw_lcp <= 0 || prompt.tokens.empty() || tokens_new.empty()) {
++        return 0;
++    }
++    if (prompt.tokens.pos_next() != static_cast<llama_pos>(prompt.tokens.size()) ||
++        tokens_new.pos_next()    != static_cast<llama_pos>(tokens_new.size())) {
++        return raw_lcp;
++    }
++    return compute_eff_lcp_impl(
++            prompt.tokens.size(),
++            tokens_new.size(),
++            raw_lcp,
++            cfg.is_recurrent_or_hybrid,
++            cfg.n_swa_reuse,
++            [&](const auto & fn) {
++                for (const auto & ck : prompt.checkpoints) {
++                    if (ck) {
++                        fn(ck->n_tokens, ck->pos_min, ck->pos_max);
++                    }
++                }
++            });
++}
++
 +server_prompt_cache_disk_match server_prompt_cache_disk::find_better(
 +        const server_tokens & tokens_new,
 +        const std::vector<common_adapter_lora_info> & lora_new,
 +        float f_keep_base,
-+        float f_sim_base) const {
++        float f_sim_base,
++        size_t max_entry_tokens,
++        bool count_stats) const {
 +    server_prompt_cache_disk_match best;
 +    best.f_keep = f_keep_base;
 +    best.f_sim  = f_sim_base;
 +
-+    if (!is_ready() || tokens_new.empty() || !lora_new.empty()) {
++    if (!is_ready() || tokens_new.empty() || !lora_new.empty() || max_entry_tokens == 0) {
 +        return best;
 +    }
 +
@@ -8847,58 +8962,27 @@
 +
 +    const int min_disk_reuse = static_cast<int>(std::min<size_t>(4096ULL, cfg.min_tokens));
 +
-+    auto compute_eff_lcp = [&](size_t n_entry, int lcp_cur, const auto & for_each_ckpt) -> int {
-+        if (lcp_cur <= 0 || n_entry == 0) {
-+            return 0;
-+        }
-+        // L3 only stores text-only prompts, so token index == position.
-+        const bool    has_new       = static_cast<size_t>(lcp_cur) < tokens_new.size();
-+        const int32_t pos_next      = lcp_cur;
-+        const int32_t pos_eval      = pos_next - (has_new ? 0 : 1);
-+        const int32_t pos_min_thold = std::max<int32_t>(0, cfg.n_swa_reuse > 0 ? pos_eval - cfg.n_swa_reuse + 2 : pos_eval);
-+
-+        int32_t live_pos_min = 0;
-+        if (cfg.is_recurrent_or_hybrid) {
-+            live_pos_min = static_cast<int32_t>(n_entry) - 1;
-+        } else if (cfg.n_swa_reuse > 0) {
-+            live_pos_min = std::max<int32_t>(0, static_cast<int32_t>(n_entry) - cfg.n_swa_reuse);
-+        }
-+        if (live_pos_min < pos_min_thold) {
-+            return lcp_cur;
-+        }
-+
-+        // Match server_prompt::get_reuse() checkpoint selection semantics so L3 never
-+        // pays ~500 ms NVMe+GPU restore for a prefix that has no usable checkpoint.
-+        int eff = 0;
-+        for_each_ckpt([&](int64_t ck_ntok, int32_t ck_pmin, int32_t ck_pmax) {
-+            if (ck_pmax <= pos_next && (ck_pmin < pos_min_thold || ck_pmin == 0)) {
-+                const int32_t p    = std::min<int32_t>(pos_next, std::max<int32_t>(ck_pmin + 1, ck_pmax));
-+                const int     cand = static_cast<int>(std::min<int64_t>(p, ck_ntok));
-+                if (cand > eff) {
-+                    eff = cand;
-+                }
-+            }
-+        });
-+        return eff;
-+    };
-+
 +    auto consider = [&](uint64_t eid, const server_tokens & st, bool from_pending, const auto & for_each_ckpt) {
-+        if (st.empty()) {
++        if (st.empty() || st.size() > max_entry_tokens) {
 +            return;
 +        }
 +        const int lcp_cur = static_cast<int>(st.get_common_prefix(tokens_new));
 +        if (lcp_cur <= 0) {
 +            return;
 +        }
-+        const int eff_lcp = compute_eff_lcp(st.size(), lcp_cur, for_each_ckpt);
++        const int eff_lcp = compute_eff_lcp_impl(
++                st.size(), tokens_new.size(), lcp_cur,
++                cfg.is_recurrent_or_hybrid, cfg.n_swa_reuse, for_each_ckpt);
 +        if (eff_lcp <= 0) {
-+            if (float(lcp_cur) / float(st.size()) >= 0.25f) {
++            if (count_stats && float(lcp_cur) / float(st.size()) >= 0.25f) {
 +                stats.skips_no_ckpt++;
 +            }
 +            return;
 +        }
 +        if (!from_pending && eff_lcp < min_disk_reuse) {
-+            stats.skips_no_ckpt++;
++            if (count_stats) {
++                stats.skips_no_ckpt++;
++            }
 +            return;
 +        }
 +        const float f_keep_cur = float(eff_lcp) / float(st.size());
@@ -9789,7 +9873,7 @@
 +}
 --- /dev/null
 +++ b/tools/server/server-prompt-cache-disk.h
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,209 @@
 +#pragma once
 +
 +#include "server-common.h"
@@ -9819,6 +9903,8 @@
 +    bool        has_mtmd               = false;
 +    bool        is_recurrent_or_hybrid = false;
 +    int32_t     n_swa_reuse            = 0;
++    bool        kv_unified             = false;
++    size_t      n_ctx_total            = 0;
 +    uint64_t    fingerprint_hi         = 0;
 +    uint64_t    fingerprint_lo  = 0;
 +};
@@ -9873,6 +9959,8 @@
 +
 +    bool   is_ready() const { return ready.load(std::memory_order_acquire); }
 +    bool   persist_enabled() const { return cfg.persist; }
++    bool   kv_unified_enabled() const { return cfg.kv_unified; }
++    size_t n_ctx_total_tokens() const { return cfg.n_ctx_total; }
 +    size_t min_tokens() const { return cfg.min_tokens; }
 +    size_t arena_size_bytes() const { return arena_bytes; }
 +
@@ -9881,12 +9969,20 @@
 +    // Bounded blocking enqueue used only during graceful shutdown to persist newest L2 entries without dropping them.
 +    bool enqueue_spill_shutdown(server_prompt_cache_state && state, int64_t deadline_steady_ms);
 +
++    // Compute checkpoint-aware effective reusable prefix length for a prompt (shared with L2/slot comparison).
++    int compute_effective_lcp(
++            const server_prompt & prompt,
++            const server_tokens & tokens_new,
++            int raw_lcp) const;
++
 +    // Search both pending write queue and committed on-disk ring index.
 +    server_prompt_cache_disk_match find_better(
 +            const server_tokens & tokens_new,
 +            const std::vector<common_adapter_lora_info> & lora_new,
 +            float f_keep_base,
-+            float f_sim_base) const;
++            float f_sim_base,
++            size_t max_entry_tokens = SIZE_MAX,
++            bool count_stats = true) const;
 +
 +    // Load matched entry (from pending RAM queue or via O_DIRECT sequential pread + CRC32C).
 +    bool read_entry(
@@ -10109,7 +10205,7 @@
  
  //
  // server_prompt
-@@ -61,6 +63,101 @@
+@@ -61,6 +63,109 @@
  // server_prompt_cache
  //
  
@@ -10144,6 +10240,14 @@
 +
 +bool server_prompt_cache::has_disk_persist() const {
 +    return disk_cache && disk_cache->is_ready() && disk_cache->persist_enabled();
++}
++
++bool server_prompt_cache::disk_kv_unified() const {
++    return disk_cache && disk_cache->is_ready() && disk_cache->kv_unified_enabled();
++}
++
++size_t server_prompt_cache::disk_n_ctx_total() const {
++    return disk_cache ? disk_cache->n_ctx_total_tokens() : 0;
 +}
 +
 +size_t server_prompt_cache::disk_min_tokens() const {
@@ -10211,7 +10315,7 @@
  size_t server_prompt_cache::size() const {
      size_t res = 0;
  
-@@ -120,13 +217,27 @@
+@@ -120,13 +225,27 @@
          }
      }
  
@@ -10243,8 +10347,12 @@
          }
      }
  
-@@ -215,7 +326,21 @@
- bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
+@@ -212,17 +331,114 @@
+     return it_best;
+ }
+ 
+-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const {
++bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, size_t max_disk_tokens) const {
      int lcp = 0;
  
 -    return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
@@ -10255,9 +10363,10 @@
 +    if (disk_cache && disk_cache->is_ready() && !tokens_new.empty() && lora_new.empty()) {
 +        const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 +        const int  lcp_base = is_empty ? 0 : static_cast<int>(prompt.tokens.get_common_prefix(tokens_new));
-+        const float f_keep_base = is_empty ? -1.0f : float(lcp_base) / float(prompt.tokens.size());
-+        const float f_sim_base  = float(lcp_base) / float(tokens_new.size());
-+        if (disk_cache->find_better(tokens_new, lora_new, f_keep_base, f_sim_base).found) {
++        const int  eff_base = is_empty ? 0 : disk_cache->compute_effective_lcp(prompt, tokens_new, lcp_base);
++        const float f_keep_base = (is_empty || eff_base <= 0) ? -1.0f : float(eff_base) / float(prompt.tokens.size());
++        const float f_sim_base  = (eff_base <= 0) ? 0.0f : float(eff_base) / float(tokens_new.size());
++        if (disk_cache->find_better(tokens_new, lora_new, f_keep_base, f_sim_base, max_disk_tokens, /*count_stats=*/false).found) {
 +            return true;
 +        }
 +    }
@@ -10265,30 +10374,34 @@
 +    return false;
  }
  
- bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-@@ -223,6 +348,85 @@
+-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
++bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, size_t max_disk_tokens) {
+     int lcp_best = 0;
  
      const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
  
-+    // Compute baseline best score (from L2 if found, otherwise from live slot)
-+    float f_keep_best = -1.0f;
-+    float f_sim_best  = 0.0f;
-+    if (!tokens_new.empty()) {
++    // Check whether L3 disk cache (or pending spill queue) has a strictly better match than L2/slot,
++    // comparing on the same checkpoint-aware effective LCP metric.
++    server_prompt_cache_disk_match disk_match;
++    if (disk_cache && disk_cache->is_ready() && !tokens_new.empty() && lora_new.empty()) {
++        float f_keep_best = -1.0f;
++        float f_sim_best  = 0.0f;
 +        if (it_found != states.cend()) {
-+            f_keep_best = float(lcp_best) / float(it_found->prompt.tokens.size());
-+            f_sim_best  = float(lcp_best) / float(tokens_new.size());
++            const int eff_best = disk_cache->compute_effective_lcp(it_found->prompt, tokens_new, lcp_best);
++            if (eff_best > 0) {
++                f_keep_best = float(eff_best) / float(it_found->prompt.tokens.size());
++                f_sim_best  = float(eff_best) / float(tokens_new.size());
++            }
 +        } else {
 +            const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 +            const int  lcp_base = is_empty ? 0 : static_cast<int>(prompt.tokens.get_common_prefix(tokens_new));
-+            f_keep_best = is_empty ? -1.0f : float(lcp_base) / float(prompt.tokens.size());
-+            f_sim_best  = float(lcp_base) / float(tokens_new.size());
++            const int  eff_base = is_empty ? 0 : disk_cache->compute_effective_lcp(prompt, tokens_new, lcp_base);
++            if (!is_empty && eff_base > 0) {
++                f_keep_best = float(eff_base) / float(prompt.tokens.size());
++                f_sim_best  = float(eff_base) / float(tokens_new.size());
++            }
 +        }
-+    }
-+
-+    // Check whether L3 disk cache (or pending spill queue) has a strictly better match than L2/slot
-+    server_prompt_cache_disk_match disk_match;
-+    if (disk_cache && disk_cache->is_ready() && !tokens_new.empty() && lora_new.empty()) {
-+        disk_match = disk_cache->find_better(tokens_new, lora_new, f_keep_best, f_sim_best);
++        disk_match = disk_cache->find_better(tokens_new, lora_new, f_keep_best, f_sim_best, max_disk_tokens, /*count_stats=*/true);
 +    }
 +
 +    if (disk_match.found) {
@@ -10299,60 +10412,60 @@
 +        size_t n_bytes = 0;
 +
 +        if (!disk_cache->read_entry(disk_match, tmp_prompt, tmp_data, read_ms, crc_ms, n_bytes)) {
-+            SRV_WRN("slot %d: L3 disk cache read failed for entry=%llu, falling back\n",
++            SRV_WRN("slot %d: L3 disk cache read failed for entry=%llu, falling back to L2/cold\n",
 +                    id_slot, static_cast<unsigned long long>(disk_match.entry_id));
-+            return false;
-+        }
-+
-+        const int64_t t_set = ggml_time_us();
-+        {
-+            const auto & data = tmp_data.main;
-+            const size_t size = data.size();
-+            const size_t n    = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
-+            if (n != size) {
-+                SRV_ERR("L3 disk cache: failed to restore target state with size %zu\n", size);
-+                return false;
-+            }
-+        }
-+        {
-+            const auto & data = tmp_data.drft;
-+            if (!data.empty()) {
-+                GGML_ASSERT(ctx_dft);
++            // Fall through to L2 candidate (it_found) if available instead of aborting early.
++        } else {
++            const int64_t t_set = ggml_time_us();
++            {
++                const auto & data = tmp_data.main;
 +                const size_t size = data.size();
-+                const size_t n    = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
++                const size_t n    = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
 +                if (n != size) {
-+                    SRV_WRN("L3 disk cache: failed to restore draft state with size %zu\n", size);
++                    SRV_ERR("L3 disk cache: failed to restore target state with size %zu\n", size);
 +                    return false;
 +                }
 +            }
++            {
++                const auto & data = tmp_data.drft;
++                if (!data.empty()) {
++                    GGML_ASSERT(ctx_dft);
++                    const size_t size = data.size();
++                    const size_t n    = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
++                    if (n != size) {
++                        SRV_WRN("L3 disk cache: failed to restore draft state with size %zu\n", size);
++                        return false;
++                    }
++                }
++            }
++
++            const double set_ms = (ggml_time_us() - t_set) / 1000.0;
++            const double mib    = n_bytes / (1024.0 * 1024.0);
++            const double speed  = read_ms > 0.0 ? (mib / (read_ms / 1000.0)) : 0.0;
++
++            SRV_INF("slot %d: L3 %s cache hit (entry=%llu, tokens=%zu, lcp=%d, eff_lcp=%d, %.1f MiB read=%.1f ms [%.0f MiB/s, crc=%.1f ms], gpu_restore=%.1f ms)\n",
++                    id_slot,
++                    disk_match.from_pending ? "pending-RAM" : "NVMe",
++                    static_cast<unsigned long long>(disk_match.entry_id),
++                    tmp_prompt.tokens.size(),
++                    disk_match.lcp,
++                    disk_match.eff_lcp,
++                    mib, read_ms, speed, crc_ms, set_ms);
++
++            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
++            if (disk_match.lcp == (int) tmp_prompt.tokens.size()) {
++                SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
++            }
++
++            prompt = std::move(tmp_prompt);
++            return true;
 +        }
-+
-+        const double set_ms = (ggml_time_us() - t_set) / 1000.0;
-+        const double mib    = n_bytes / (1024.0 * 1024.0);
-+        const double speed  = read_ms > 0.0 ? (mib / (read_ms / 1000.0)) : 0.0;
-+
-+        SRV_INF("slot %d: L3 %s cache hit (entry=%llu, tokens=%zu, lcp=%d, eff_lcp=%d, %.1f MiB read=%.1f ms [%.0f MiB/s, crc=%.1f ms], gpu_restore=%.1f ms)\n",
-+                id_slot,
-+                disk_match.from_pending ? "pending-RAM" : "NVMe",
-+                static_cast<unsigned long long>(disk_match.entry_id),
-+                tmp_prompt.tokens.size(),
-+                disk_match.lcp,
-+                disk_match.eff_lcp,
-+                mib, read_ms, speed, crc_ms, set_ms);
-+
-+        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
-+        if (disk_match.lcp == (int) tmp_prompt.tokens.size()) {
-+            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
-+        }
-+
-+        prompt = std::move(tmp_prompt);
-+        return true;
 +    }
 +
      // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
      const auto it_best = states.erase(it_found, it_found);
  
-@@ -275,11 +479,20 @@
+@@ -275,11 +491,20 @@
  }
  
  void server_prompt_cache::update() {
@@ -10376,7 +10489,7 @@
          }
      }
  
-@@ -291,10 +504,7 @@
+@@ -291,10 +516,7 @@
  
      if (limit_tokens > 0) {
          while (!states.empty() && n_tokens() > limit_tokens_cur) {
@@ -10388,6 +10501,26 @@
          }
      }
  
+@@ -451,7 +673,18 @@
+ 
+     // the checks above only tell if the outgoing state is worth saving
+     // the cache can still hold a better start for this task, so ask it
+-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
++    size_t max_disk_tokens = SIZE_MAX;
++    if (prompt_cache->disk_kv_unified() && prompt_cache->disk_n_ctx_total() > 0) {
++        size_t active_kv = 0;
++        for (const auto & s : slots) {
++            if (s.is_processing && s.id != ret->id && s.prompt) {
++                active_kv += static_cast<size_t>(s.prompt->n_tokens());
++            }
++        }
++        const size_t total = prompt_cache->disk_n_ctx_total();
++        max_disk_tokens = (total > active_kv) ? (total - active_kv) : 0;
++    }
++    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, max_disk_tokens);
+ 
+     return { ret->id, update_cache };
+ }
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -77,11 +77,12 @@
@@ -10407,7 +10540,7 @@
  
      std::list<server_prompt_cache_state> states;
  
-@@ -91,7 +92,22 @@
+@@ -91,7 +92,24 @@
      // in tokens, 0 = no limit
      size_t limit_tokens = 0;
  
@@ -10421,6 +10554,8 @@
 +    void configure_small_cap(int32_t small_mib, size_t min_tokens_large);
 +    bool init_disk_cache(const server_prompt_cache_disk_config & cfg);
 +    bool has_disk_persist() const;
++    bool disk_kv_unified() const;
++    size_t disk_n_ctx_total() const;
 +    size_t disk_min_tokens() const;
 +    void flush_to_disk(int max_drain_ms = 8000);
 +
@@ -10430,8 +10565,16 @@
  
      size_t n_tokens() const;
  
-@@ -108,6 +124,9 @@
-     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+@@ -102,12 +120,15 @@
+     // lora_new: the lora config of the new prompt, the states made with another config are skipped
+     std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
+ 
+-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
++    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, size_t max_disk_tokens = SIZE_MAX) const;
+ 
+     // restore the result of find_better into the slot `id_slot`
+-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
++    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, size_t max_disk_tokens = SIZE_MAX);
  
      void update();
 +
